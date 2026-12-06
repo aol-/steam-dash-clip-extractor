@@ -33,6 +33,9 @@ from evdev import ecodes
 
 running = True
 capture_lock = threading.Lock()
+_notify_lock = threading.Lock()
+_last_notify_id = 0
+_last_notify_timer: threading.Timer | None = None
 
 
 def _handle_signal(_signum: int, _frame) -> None:
@@ -63,17 +66,27 @@ def parse_target_processes(cli_values: list[str] | None) -> set[str]:
 
 
 def is_target_process_running(targets: set[str]) -> bool:
-    """Check /proc/*/comm for any configured target process (or True if unfiltered)."""
+    """Check /proc/*/comm and cmdline basenames for any configured target process (or True if unfiltered)."""
     if not targets:
         return True
+    short_targets = {t[:15] for t in targets}
+    valid_comms = targets | short_targets
     try:
         for entry in os.scandir("/proc"):
             if not entry.name.isdigit():
                 continue
             try:
                 with open(f"/proc/{entry.name}/comm", "r", encoding="utf-8", errors="ignore") as f:
-                    if f.read().strip() in targets:
+                    if f.read().strip() in valid_comms:
                         return True
+                with open(f"/proc/{entry.name}/cmdline", "rb") as f:
+                    raw_cmd = f.read()
+                if raw_cmd:
+                    first_tok = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                    if first_tok:
+                        base = first_tok.replace("\\", "/").rsplit("/", 1)[-1]
+                        if base in targets or base.removesuffix(".exe") in targets:
+                            return True
             except OSError:
                 continue
     except OSError:
@@ -189,12 +202,12 @@ def list_all_mice(button_code: int, button_name: str) -> int:
     return 0
 
 
-def find_active_bg_dir(video_dir: Path, appid: str | None) -> Path | None:
-    """Find the most recently updated active bg_* Steam recording buffer directory."""
+def find_active_bg_dir(video_dir: Path, appid: str | None) -> tuple[Path | None, float]:
+    """Find the most recently updated active bg_* Steam recording buffer directory and its freshness mtime."""
     if not video_dir.is_dir():
-        return None
+        return None, 0.0
     pattern = f"bg_{appid}_*" if appid else "bg_*"
-    candidates = []
+    candidates: list[tuple[float, Path]] = []
     for cand in video_dir.glob(pattern):
         if not cand.is_dir():
             continue
@@ -203,13 +216,47 @@ def find_active_bg_dir(video_dir: Path, appid: str | None) -> Path | None:
         init1 = cand / "init-stream1.m4s"
         if mpd.is_file() and init0.is_file() and init1.is_file():
             try:
-                candidates.append((mpd.stat().st_mtime, cand))
+                mtime = mpd.stat().st_mtime
+                chunk_names = sorted(
+                    p.name for p in cand.iterdir()
+                    if p.name.startswith("chunk-stream0-") and p.name.endswith(".m4s")
+                )
+                if chunk_names:
+                    mtime = max(mtime, (cand / chunk_names[-1]).stat().st_mtime)
+                candidates.append((mtime, cand))
             except OSError:
                 continue
     if not candidates:
-        return None
+        return None, 0.0
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+    return candidates[0][1], candidates[0][0]
+
+
+def cleanup_stale_staging_dirs(clips_dir: Path) -> int:
+    """Remove leftover .tmp_* staging folders from dead processes or abandoned runs."""
+    if not clips_dir.is_dir():
+        return 0
+    removed = 0
+    now = time.time()
+    for cand in clips_dir.glob(".tmp_*"):
+        if not cand.is_dir():
+            continue
+        remove = False
+        m_pid = re.search(r"_(\d+)$", cand.name)
+        if m_pid:
+            if not Path(f"/proc/{m_pid.group(1)}").exists():
+                remove = True
+        if not remove:
+            try:
+                if (now - cand.stat().st_mtime) > 300:
+                    remove = True
+            except OSError:
+                remove = True
+        if remove:
+            shutil.rmtree(cand, ignore_errors=True)
+            removed += 1
+            print(f"[{time.strftime('%H:%M:%S')}] Cleaned up stale staging directory: {cand.name}", flush=True)
+    return removed
 
 
 def parse_segment_duration_sec(mpd_text: str) -> float:
@@ -258,15 +305,91 @@ def rewrite_static_mpd(mpd_text: str, duration_sec: int) -> str:
     return out
 
 
-def send_notification(title: str, body: str) -> None:
+def _close_notification(notif_id: int) -> None:
+    """Explicitly dismiss an active notification via D-Bus (needed for GNOME critical banners)."""
+    global _last_notify_id, _last_notify_timer
+    with _notify_lock:
+        if _last_notify_id == notif_id:
+            _last_notify_id = 0
+            _last_notify_timer = None
     try:
-        subprocess.Popen(
-            ["notify-send", "-a", "Steam Clip Trigger", "-i", "video-x-generic", title, body],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
+        if shutil.which("gdbus"):
+            subprocess.run(
+                [
+                    "gdbus", "call", "--session",
+                    "--dest", "org.freedesktop.Notifications",
+                    "--object-path", "/org/freedesktop/Notifications",
+                    "--method", "org.freedesktop.Notifications.CloseNotification",
+                    str(notif_id),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        elif shutil.which("busctl"):
+            subprocess.run(
+                [
+                    "busctl", "--user", "call",
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "CloseNotification", "u", str(notif_id),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+    except Exception:
         pass
+
+
+def send_notification(
+    title: str,
+    body: str,
+    urgency: str = "critical",
+    timeout_sec: float = 2.5,
+    sound: bool = False,
+    icon: str = "video-x-generic",
+) -> None:
+    """Send a transient, fullscreen-visible desktop notification and auto-dismiss it via D-Bus."""
+    def _worker() -> None:
+        global _last_notify_id, _last_notify_timer
+        timeout_ms = max(500, int(timeout_sec * 1000)) if timeout_sec > 0 else 2500
+        cmd = [
+            "notify-send",
+            "--print-id",
+            "-a", "Steam Clip Trigger",
+            "-i", icon,
+            "-u", urgency,
+            "-e",
+            "-t", str(timeout_ms),
+        ]
+        if not sound:
+            cmd.extend(["-h", "boolean:suppress-sound:true"])
+        with _notify_lock:
+            if _last_notify_id > 0:
+                cmd.extend(["-r", str(_last_notify_id)])
+        cmd.extend([title, body])
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+            out = res.stdout.strip()
+            if res.returncode == 0 and out.isdigit():
+                nid = int(out)
+                if nid > 0:
+                    with _notify_lock:
+                        if _last_notify_timer is not None:
+                            _last_notify_timer.cancel()
+                            _last_notify_timer = None
+                        _last_notify_id = nid
+                        if timeout_sec > 0:
+                            t = threading.Timer(timeout_sec, _close_notification, args=(nid,))
+                            t.daemon = True
+                            t.start()
+                            _last_notify_timer = t
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def capture_live_buffer_clip(
@@ -276,15 +399,48 @@ def capture_live_buffer_clip(
     duration_sec: int,
     settle_sec: float,
     notify: bool,
+    max_buffer_age: float = 60.0,
+    notify_urgency: str = "critical",
+    notify_timeout: float = 2.5,
+    notify_sound: bool = False,
 ) -> Path | None:
     """Slice the last `duration_sec` of completed DASH chunks into an atomic clip_* folder."""
     if not capture_lock.acquire(blocking=False):
         print(f"[{time.strftime('%H:%M:%S')}] Capture already in progress; skipping overlapping trigger.", flush=True)
         return None
 
+    staging_dir: Path | None = None
     try:
-        bg_dir = find_active_bg_dir(video_dir, appid)
+        bg_dir, bg_mtime = find_active_bg_dir(video_dir, appid)
         if bg_dir is None:
+            print(f"[{time.strftime('%H:%M:%S')}] No active live buffer found in {video_dir} (appid={appid or 'any'}).", file=sys.stderr, flush=True)
+            if notify:
+                send_notification(
+                    "Clip Capture Failed",
+                    "No active Steam recording buffer found",
+                    urgency=notify_urgency,
+                    timeout_sec=notify_timeout,
+                    sound=notify_sound,
+                    icon="dialog-warning",
+                )
+            return None
+
+        if max_buffer_age > 0 and (time.time() - bg_mtime) > max_buffer_age:
+            age = time.time() - bg_mtime
+            print(
+                f"[{time.strftime('%H:%M:%S')}] Live buffer {bg_dir.name} is stale ({age:.1f}s > {max_buffer_age:.1f}s).",
+                file=sys.stderr,
+                flush=True,
+            )
+            if notify:
+                send_notification(
+                    "Clip Capture Failed",
+                    "Steam recording buffer is stale/inactive",
+                    urgency=notify_urgency,
+                    timeout_sec=notify_timeout,
+                    sound=notify_sound,
+                    icon="dialog-warning",
+                )
             return None
 
         resolved_appid = appid
@@ -305,49 +461,96 @@ def capture_live_buffer_clip(
 
         if not common:
             print(f"[{time.strftime('%H:%M:%S')}] Live buffer {bg_dir.name} has no completed chunks yet.", file=sys.stderr, flush=True)
+            if notify:
+                send_notification(
+                    "Clip Capture Failed",
+                    "Live buffer has no completed chunks yet",
+                    urgency=notify_urgency,
+                    timeout_sec=notify_timeout,
+                    sound=notify_sound,
+                    icon="dialog-warning",
+                )
             return None
 
-        mpd_text = (bg_dir / "session.mpd").read_text(encoding="utf-8", errors="ignore")
-        chunk_sec = parse_segment_duration_sec(mpd_text)
-        num_chunks = max(1, math.ceil(duration_sec / chunk_sec))
-        selected = common[-num_chunks:]
-
         clips_dir.mkdir(parents=True, exist_ok=True)
-        utc_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
-        base_name = f"clip_{resolved_appid}_{utc_stamp}"
-        final_dir = clips_dir / base_name
-        suffix = 1
-        while final_dir.exists():
-            final_dir = clips_dir / f"{base_name}_{suffix}"
-            suffix += 1
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if attempt > 0:
+                vmap, amap, common = common_chunk_indices(bg_dir)
+                if not common:
+                    raise RuntimeError("Live buffer has no completed chunks on retry")
 
-        staging_dir = clips_dir / f".tmp_{final_dir.name}_{os.getpid()}"
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            mpd_text = (bg_dir / "session.mpd").read_text(encoding="utf-8", errors="ignore")
+            chunk_sec = parse_segment_duration_sec(mpd_text)
+            num_chunks = max(1, math.ceil(duration_sec / chunk_sec))
+            selected = common[-num_chunks:]
 
-        clip_video_dir = staging_dir / "video" / bg_dir.name
-        clip_video_dir.mkdir(parents=True, exist_ok=True)
+            utc_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+            base_name = f"clip_{resolved_appid}_{utc_stamp}"
+            final_dir = clips_dir / base_name
+            suffix = 1
+            while final_dir.exists():
+                final_dir = clips_dir / f"{base_name}_{suffix}"
+                suffix += 1
 
-        shutil.copy2(bg_dir / "init-stream0.m4s", clip_video_dir / "init-stream0.m4s")
-        shutil.copy2(bg_dir / "init-stream1.m4s", clip_video_dir / "init-stream1.m4s")
-        for idx, seg_num in enumerate(selected, start=1):
-            shutil.copy2(vmap[seg_num], clip_video_dir / f"chunk-stream0-{idx:05d}.m4s")
-            shutil.copy2(amap[seg_num], clip_video_dir / f"chunk-stream1-{idx:05d}.m4s")
+            staging_dir = clips_dir / f".tmp_{final_dir.name}_{os.getpid()}"
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
-        static_mpd = rewrite_static_mpd(mpd_text, max(1, round(len(selected) * chunk_sec)))
-        (clip_video_dir / "session.mpd").write_text(static_mpd, encoding="utf-8")
+            clip_video_dir = staging_dir / "video" / bg_dir.name
+            clip_video_dir.mkdir(parents=True, exist_ok=True)
 
-        os.replace(staging_dir, final_dir)
-        actual_sec = len(selected) * chunk_sec
-        print(
-            f"[{time.strftime('%H:%M:%S')}] Captured {actual_sec:.1f}s ({len(selected)} chunks) -> {final_dir}",
-            flush=True,
-        )
-        if notify:
-            send_notification("Clip Captured", f"Saved {actual_sec:.0f}s highlight ({final_dir.name})")
-        return final_dir
+            try:
+                shutil.copyfile(bg_dir / "init-stream0.m4s", clip_video_dir / "init-stream0.m4s")
+                shutil.copyfile(bg_dir / "init-stream1.m4s", clip_video_dir / "init-stream1.m4s")
+                for idx, seg_num in enumerate(selected, start=1):
+                    shutil.copyfile(vmap[seg_num], clip_video_dir / f"chunk-stream0-{idx:05d}.m4s")
+                    shutil.copyfile(amap[seg_num], clip_video_dir / f"chunk-stream1-{idx:05d}.m4s")
+
+                static_mpd = rewrite_static_mpd(mpd_text, max(1, round(len(selected) * chunk_sec)))
+                (clip_video_dir / "session.mpd").write_text(static_mpd, encoding="utf-8")
+
+                os.replace(staging_dir, final_dir)
+                staging_dir = None
+                actual_sec = len(selected) * chunk_sec
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Captured {actual_sec:.1f}s ({len(selected)} chunks) -> {final_dir}",
+                    flush=True,
+                )
+                if notify:
+                    send_notification(
+                        "Clip Captured",
+                        f"Saved {actual_sec:.0f}s highlight ({final_dir.name})",
+                        urgency=notify_urgency,
+                        timeout_sec=notify_timeout,
+                        sound=notify_sound,
+                    )
+                return final_dir
+            except FileNotFoundError as exc:
+                last_exc = exc
+                if staging_dir is not None:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    staging_dir = None
+                if attempt == 0:
+                    print(f"[{time.strftime('%H:%M:%S')}] Ring-buffer chunk rotated mid-copy; retrying...", flush=True)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return None
     except Exception as exc:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
         print(f"[{time.strftime('%H:%M:%S')}] Live buffer capture failed: {exc}", file=sys.stderr, flush=True)
+        if notify:
+            send_notification(
+                "Clip Capture Failed",
+                str(exc)[:120],
+                urgency=notify_urgency,
+                timeout_sec=notify_timeout,
+                sound=notify_sound,
+                icon="dialog-warning",
+            )
         return None
     finally:
         capture_lock.release()
@@ -388,21 +591,47 @@ def handle_button_trigger(args, key_code: int) -> None:
     clips_dir = Path(args.clips_dir)
 
     if args.mode in ("auto", "buffer"):
-        active_bg = find_active_bg_dir(video_dir, args.appid)
-        if active_bg is not None:
+        active_bg, bg_mtime = find_active_bg_dir(video_dir, args.appid)
+        is_fresh = active_bg is not None and (
+            args.max_buffer_age <= 0 or (time.time() - bg_mtime) <= args.max_buffer_age
+        )
+        if is_fresh:
             t = threading.Thread(
                 target=capture_live_buffer_clip,
-                args=(video_dir, clips_dir, args.appid, args.duration, args.settle_sec, args.notify),
+                args=(
+                    video_dir,
+                    clips_dir,
+                    args.appid,
+                    args.duration,
+                    args.settle_sec,
+                    args.notify,
+                    args.max_buffer_age,
+                    args.notify_urgency,
+                    args.notify_timeout,
+                    args.notify_sound,
+                ),
                 daemon=True,
             )
             t.start()
             return
         if args.mode == "buffer":
-            print(
-                f"[{time.strftime('%H:%M:%S')}] No active live buffer found in {video_dir} (appid={args.appid or 'any'}).",
-                file=sys.stderr,
-                flush=True,
-            )
+            if active_bg is None:
+                msg = f"No active live buffer found in {video_dir} (appid={args.appid or 'any'})."
+                toast = "No active Steam recording buffer found"
+            else:
+                age = time.time() - bg_mtime
+                msg = f"Live buffer {active_bg.name} is stale ({age:.1f}s > {args.max_buffer_age:.1f}s)."
+                toast = "Steam recording buffer is stale/inactive"
+            print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+            if args.notify:
+                send_notification(
+                    "Clip Capture Failed",
+                    toast,
+                    urgency=args.notify_urgency,
+                    timeout_sec=args.notify_timeout,
+                    sound=args.notify_sound,
+                    icon="dialog-warning",
+                )
             return
 
     trigger_hotkey_clip(
@@ -519,7 +748,39 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--notify",
         action="store_true",
-        help="Send desktop notification when a buffer clip is captured",
+        dest="notify",
+        default=True,
+        help="Send desktop notification when a buffer clip is captured (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-notify",
+        action="store_false",
+        dest="notify",
+        help="Disable desktop notifications for buffer clip capture",
+    )
+    parser.add_argument(
+        "--notify-urgency",
+        choices=("low", "normal", "critical"),
+        default="critical",
+        help="Notification urgency (default: critical so Wayland/GNOME shows banners over fullscreen games)",
+    )
+    parser.add_argument(
+        "--notify-timeout",
+        type=float,
+        default=2.5,
+        help="Seconds before auto-dismissing notifications via D-Bus (default: 2.5)",
+    )
+    parser.add_argument(
+        "--notify-sound",
+        action="store_true",
+        default=False,
+        help="Allow desktop notification sound (default: suppressed)",
+    )
+    parser.add_argument(
+        "--max-buffer-age",
+        type=float,
+        default=60.0,
+        help="Max seconds since last live buffer chunk/MPD update before treating buffer as stale (0 = disable, default: 60)",
     )
     parser.add_argument(
         "--list-mice",
@@ -554,6 +815,10 @@ def main() -> int:
             args.duration,
             0.0,
             args.notify,
+            0.0,
+            args.notify_urgency,
+            args.notify_timeout,
+            args.notify_sound,
         )
         return 0 if out is not None else 1
 
@@ -562,9 +827,13 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    if args.mode in ("auto", "buffer"):
+        cleanup_stale_staging_dirs(Path(args.clips_dir))
+
     print(
         f"steam-clip-button active: mode={args.mode}, button={args.button}, "
         f"process={sorted(targets) if targets else 'any'}, appid={args.appid or 'any'}, "
+        f"notify={args.notify} ({args.notify_urgency}, {args.notify_timeout}s), "
         f"video_dir={args.video_dir}, clips_dir={args.clips_dir}",
         flush=True,
     )
@@ -579,11 +848,14 @@ def main() -> int:
             now = time.monotonic()
             if not devices or (now - last_scan) >= args.rescan:
                 last_scan = now
-                found = discover_mouse_paths(button_code)
+                found = sorted(discover_mouse_paths(button_code))
                 if found != active_paths:
                     close_devices(devices)
-                    active_paths = found
-                    devices = open_devices(active_paths)
+                    devices = open_devices(found)
+                    active_paths = sorted(d.path for d in devices.values())
+                    if len(active_paths) < len(found):
+                        missing = sorted(set(found) - set(active_paths))
+                        print(f"Will retry unopened mouse device(s) on next rescan: {missing}", file=sys.stderr, flush=True)
                     if not devices:
                         print(f"Waiting for mouse with {args.button}...", flush=True)
 

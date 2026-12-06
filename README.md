@@ -15,8 +15,10 @@ Extracts clean `.mp4` videos from Steam's native Game Recording `clip_*` folders
 - Optional `--mute-ui-chimes` stubbing for Steam toast `.wav` sounds.
 
 `steam-clip-button` (companion daemon):
-- Passively listens (read-only `evdev`, no grab, zero input latency) for `BTN_EXTRA` (Mouse5 / small front thumb button) with automatic hotplug rescanning.
+- Passively listens (read-only `evdev`, no grab, zero input latency) for `BTN_EXTRA` (Mouse5 / small front thumb button) with automatic hotplug rescanning and partial-open recovery.
 - **`--mode auto` / `--mode buffer`:** Slices the last `--duration` seconds (default `10`s → 4 × 3s segments, waiting up to `--settle-sec` for the active segment at press time to finish) directly from Steam's live `bg_<appid>_*` buffer into an atomic `clip_<appid>_<UTC>` folder — **works even with Steam Overlay disabled**, zero `ydotool` dependency, zero mid-game CPU/GPU encode.
+- **Fullscreen-visible notifications (on by default):** Sends transient `critical` desktop notifications (`--notify-urgency`, `--notify-timeout 2.5`, `--no-notify`, `--notify-sound`) that bypass GNOME/Wayland fullscreen suppression without stealing focus, auto-dismissing cleanly via D-Bus `CloseNotification`.
+- **Self-healing recovery:** Sweeps orphaned `.tmp_*` staging folders and `.tmp_*.mp4` interrupted exports on startup/lock, checks live buffer freshness via latest chunk mtime (`--max-buffer-age`), retries once if Steam rotates a ring-buffer chunk mid-copy, and matches truncated 15-char `/proc/*/comm` or full `cmdline` basenames.
 - **`--mode hotkey`:** Falls back to emitting `KEY_SCROLLLOCK` (or `--key`) via `ydotoold` when no live buffer is active.
 - Diagnostics: `--list-mice` lists physical mouse `evdev` devices and `BTN_EXTRA` support; `--test-capture` tests a live buffer slice immediately.
 
