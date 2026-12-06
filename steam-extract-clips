@@ -173,6 +173,10 @@ def is_clip_processed(clip_path: str, history: dict, force_reextract: bool = Fal
 def mark_clip_extracted(clip_path: str, out_file: str, history: dict, hist_path: str):
     folder_name = os.path.basename(clip_path)
     try:
+        os.remove(os.path.join(clip_path, ".atomic"))
+    except OSError:
+        pass
+    try:
         with open(os.path.join(clip_path, ".extracted"), "w", encoding="utf-8") as f:
             f.write(f"extracted_to: {out_file}\ntimestamp: {time.time()}\n")
     except Exception:
@@ -224,8 +228,9 @@ def extract_clip(
 
     mpd_file = mpd_candidates[0]
     video_seg_dir = os.path.dirname(mpd_file)
+    is_atomic = os.path.exists(os.path.join(clip_path, ".atomic"))
     try:
-        if time.time() - os.path.getmtime(mpd_file) < 3:
+        if not is_atomic and time.time() - os.path.getmtime(mpd_file) < 3:
             return False
         with open(mpd_file, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()

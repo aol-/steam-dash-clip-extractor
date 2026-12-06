@@ -10,7 +10,7 @@ Extracts clean `.mp4` videos from Steam's native Game Recording `clip_*` folders
 `steam-extract-clips`:
 - Auto-discovers `BackgroundRecordPath` from Steam's `localconfig.vdf` (or `--clips-dir` / `STEAM_CLIPS_DIR`).
 - Muxes `init-stream*.m4s` + `chunk-stream*.m4s` directly into clean faststart `.mp4` files (zero FFmpeg DASH warnings) with optional NVENC downscaling (`--height 1440`, `--height 0` for native).
-- Runs as a background `--watch` service that suspends while games are running (zero CPU/NVENC contention mid-match), or triggers on demand (`trigger-clip-extraction --force`).
+- Runs as a background `--watch` service that suspends while games are running (zero CPU/NVENC contention mid-match), or processes clips immediately on capture (`--watch --live --interval 1` with `Nice=19` / `IOSchedulingClass=idle` and `.atomic` handoff to skip the 3s settle wait for instant lossless 1440p remuxing on modern CPUs), or triggers on demand (`trigger-clip-extraction --force`).
 - Maintains `.extracted_history.json` so clips you delete from the export folder are never re-extracted automatically.
 - Optional `--mute-ui-chimes` stubbing for Steam toast `.wav` sounds.
 

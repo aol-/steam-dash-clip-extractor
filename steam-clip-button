@@ -509,6 +509,7 @@ def capture_live_buffer_clip(
 
                 static_mpd = rewrite_static_mpd(mpd_text, max(1, round(len(selected) * chunk_sec)))
                 (clip_video_dir / "session.mpd").write_text(static_mpd, encoding="utf-8")
+                (staging_dir / ".atomic").touch()
 
                 os.replace(staging_dir, final_dir)
                 staging_dir = None
