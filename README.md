@@ -1,34 +1,38 @@
 # Steam DASH Clip Extractor (`steam-dash-clip-extractor`)
 
-Extracts clean `.mp4` videos from Steam's native Game Recording `clip_*` folders (`session.mpd`).
+Extracts clean `.mp4` videos from Steam's native Game Recording `clip_*` folders (`session.mpd` / fMP4 DASH chunks) and captures 10-second highlights directly from Steam's live background recording buffer using your mouse's front thumb button (`BTN_EXTRA` / Mouse5).
 
 ## Why?
 
-Steam Game Recording stores clips as fragmented DASH chunks with a non-zero `start="PT..."` attribute inside `session.mpd`, which causes standard FFmpeg invocations to output corrupt or empty files.
+- Steam Game Recording stores clips as fragmented DASH chunks (`init-stream*.m4s` + `chunk-stream*.m4s`) with a non-zero `start="PT..."` attribute inside `session.mpd`.
+- When Steam Overlay is disabled (`OverlayAppEnable = "0"`), Steam's built-in `InstantClipKey` hotkey does not fire — even while Steam's background recording buffer (`bg_<appid>_*`) is actively writing lossless 3-second segments.
 
 `steam-extract-clips`:
-- Rewrites the MPD `start` offset to `PT0.0S` cleanly in a temporary manifest before muxing/transcoding.
-- Runs as a background `--watch` service that waits until active games exit (zero CPU/NVENC contention mid-match), or triggers on demand via hotkey (`trigger-clip-extraction --force`).
+- Auto-discovers `BackgroundRecordPath` from Steam's `localconfig.vdf` (or `--clips-dir` / `STEAM_CLIPS_DIR`).
+- Muxes `init-stream*.m4s` + `chunk-stream*.m4s` directly into clean faststart `.mp4` files (zero FFmpeg DASH warnings) with optional NVENC downscaling (`--height 1440`, `--height 0` for native).
+- Runs as a background `--watch` service that suspends while games are running (zero CPU/NVENC contention mid-match), or triggers on demand (`trigger-clip-extraction --force`).
 - Maintains `.extracted_history.json` so clips you delete from the export folder are never re-extracted automatically.
-- Supports direct lossless `-c copy` or automatic NVENC downscaling (`--height 1440`, `--height 0` for native).
 - Optional `--mute-ui-chimes` stubbing for Steam toast `.wav` sounds.
 
-`steam-clip-button` (optional companion daemon):
-- Passively listens (read-only `evdev`, no grab, zero input latency) for `BTN_EXTRA` (Mouse5) with automatic hotplug rescanning.
-- Emits `KEY_F19` through `ydotoold` so Steam Game Recording's Instant Clip (`InstantClipKey = "KEY_F19"`, e.g. 10-second clips) captures highlights even when a game locks mouse buttons or under Wayland/XWayland.
-- Configurable via CLI flags (`--process`, `--button`, `--key`, `--debounce`, `--hold-ms`, `--ydotool-bin`, `--ydotool-socket`) or `CLIP_TARGET_PROCESS` / `YDOTOOL_SOCKET`.
+`steam-clip-button` (companion daemon):
+- Passively listens (read-only `evdev`, no grab, zero input latency) for `BTN_EXTRA` (Mouse5 / small front thumb button) with automatic hotplug rescanning.
+- **`--mode auto` / `--mode buffer`:** Slices the last `--duration` seconds (default `10`s → 4 × 3s segments, waiting up to `--settle-sec` for the active segment at press time to finish) directly from Steam's live `bg_<appid>_*` buffer into an atomic `clip_<appid>_<UTC>` folder — **works even with Steam Overlay disabled**, zero `ydotool` dependency, zero mid-game CPU/GPU encode.
+- **`--mode hotkey`:** Falls back to emitting `KEY_SCROLLLOCK` (or `--key`) via `ydotoold` when no live buffer is active.
+- Diagnostics: `--list-mice` lists physical mouse `evdev` devices and `BTN_EXTRA` support; `--test-capture` tests a live buffer slice immediately.
 
 ## Install
 
 ```bash
 install -Dm755 steam-extract-clips trigger-clip-extraction steam-clip-button ~/.local/bin/
 install -Dm644 systemd/steam-extract-clips.service systemd/steam-clip-button.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now steam-extract-clips.service
-# Optional Mouse5 -> KEY_F19 instant-clip daemon (requires python-evdev + ydotoold.service):
-systemctl --user enable --now steam-clip-button.service
+systemctl --user daemon-reload && systemctl --user enable --now steam-extract-clips.service steam-clip-button.service
 ```
 
-Customize input/output folders via flags (`--clips-dir`, `--output-dir`, `--appid`) or environment variables (`STEAM_CLIPS_DIR`, `STEAM_EXPORT_DIR`).
+Example Quake Live (`282440`) direct-buffer override:
+
+```bash
+steam-clip-button --mode buffer --appid 282440 --process quakelive_steam --button BTN_EXTRA --duration 10
+```
 
 ## License
 

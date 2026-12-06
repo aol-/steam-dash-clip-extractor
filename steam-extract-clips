@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -32,6 +33,16 @@ def discover_default_clips_dir() -> str:
     env_dir = os.environ.get("STEAM_CLIPS_DIR")
     if env_dir:
         return env_dir
+    for vdf in sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/config/localconfig.vdf"))):
+        try:
+            text = Path(vdf).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        m = re.search(r'"BackgroundRecordPath"\s+"([^"]+)"', text)
+        if m:
+            candidate = os.path.join(os.path.expanduser(m.group(1)), "clips")
+            if os.path.isdir(candidate):
+                return candidate
     matches = sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/gamerecordings/clips")))
     if matches:
         return matches[0]
@@ -212,6 +223,7 @@ def extract_clip(
         return False
 
     mpd_file = mpd_candidates[0]
+    video_seg_dir = os.path.dirname(mpd_file)
     try:
         if time.time() - os.path.getmtime(mpd_file) < 3:
             return False
@@ -221,28 +233,72 @@ def extract_clip(
         print(f"[-] Failed to read {mpd_file}: {e}")
         return False
 
-    source_height = get_stream_height(mpd_file)
-    fixed_content = re.sub(r'start="PT[^"]*S"', 'start="PT0.0S"', content)
-    temp_mpd = os.path.join(os.path.dirname(mpd_file), ".session_export.mpd")
+    init_video = os.path.join(video_seg_dir, "init-stream0.m4s")
+    init_audio = os.path.join(video_seg_dir, "init-stream1.m4s")
+    v_chunks = sorted(glob.glob(os.path.join(video_seg_dir, "chunk-stream0-*.m4s")))
+    a_chunks = sorted(glob.glob(os.path.join(video_seg_dir, "chunk-stream1-*.m4s")))
 
+    temp_mpd = os.path.join(video_seg_dir, ".session_export.mpd")
     try:
-        with open(temp_mpd, "w", encoding="utf-8") as f:
-            f.write(fixed_content)
+        if os.path.isfile(init_video) and v_chunks:
+            with tempfile.TemporaryDirectory() as td:
+                v_raw = os.path.join(td, "v.mp4")
+                with open(v_raw, "wb") as vf:
+                    with open(init_video, "rb") as inf:
+                        vf.write(inf.read())
+                    for ch in v_chunks:
+                        with open(ch, "rb") as cf:
+                            vf.write(cf.read())
 
-        if max_height > 0 and source_height > max_height:
-            cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", temp_mpd,
-                "-vf", f"scale=-2:{max_height}",
-                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20",
-                "-c:a", "copy", tmp_file,
-            ]
-            mode_desc = f"Downscaled to {max_height}p via NVENC"
+                inputs = ["-i", v_raw]
+                if os.path.isfile(init_audio) and a_chunks:
+                    a_raw = os.path.join(td, "a.mp4")
+                    with open(a_raw, "wb") as af:
+                        with open(init_audio, "rb") as inf:
+                            af.write(inf.read())
+                        for ch in a_chunks:
+                            with open(ch, "rb") as cf:
+                                af.write(cf.read())
+                    inputs.extend(["-i", a_raw])
+
+                source_height = get_stream_height(v_raw)
+                if max_height > 0 and source_height > max_height:
+                    cmd = [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        *inputs,
+                        "-vf", f"scale=-2:{max_height}",
+                        "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20",
+                        "-c:a", "copy", "-movflags", "+faststart", tmp_file,
+                    ]
+                    mode_desc = f"Downscaled to {max_height}p via NVENC"
+                else:
+                    cmd = [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        *inputs,
+                        "-c", "copy", "-movflags", "+faststart", tmp_file,
+                    ]
+                    mode_desc = f"Direct fMP4 copy ({source_height}p)"
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         else:
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", temp_mpd, "-c", "copy", tmp_file]
-            mode_desc = f"Direct copy ({source_height}p)"
+            source_height = get_stream_height(mpd_file)
+            fixed_content = re.sub(r'start="PT[^"]*S"', 'start="PT0.0S"', content)
+            with open(temp_mpd, "w", encoding="utf-8") as f:
+                f.write(fixed_content)
 
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if max_height > 0 and source_height > max_height:
+                cmd = [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-i", temp_mpd,
+                    "-vf", f"scale=-2:{max_height}",
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20",
+                    "-c:a", "copy", tmp_file,
+                ]
+                mode_desc = f"Downscaled to {max_height}p via NVENC"
+            else:
+                cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", temp_mpd, "-c", "copy", tmp_file]
+                mode_desc = f"Direct copy ({source_height}p)"
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
         if res.returncode == 0 and os.path.exists(tmp_file) and os.path.getsize(tmp_file) > 0:
             os.rename(tmp_file, out_file)
             size_mb = os.path.getsize(out_file) / (1024 * 1024)
@@ -365,15 +421,40 @@ def main():
 
     if args.watch:
         print(f"[*] Watching {args.clips_dir} -> {args.output_dir}")
+        was_running = is_game_running()
+        if args.live or not was_running:
+            run_extraction(
+                args.clips_dir, args.output_dir,
+                appid_filter=args.appid, max_height=args.height,
+                force=args.live, sync_delete=args.sync_delete,
+                mute_chimes=args.mute_ui_chimes,
+            )
         try:
             while True:
-                run_extraction(
-                    args.clips_dir, args.output_dir,
-                    appid_filter=args.appid, max_height=args.height,
-                    force=(args.live or args.force), sync_delete=args.sync_delete,
-                    mute_chimes=args.mute_ui_chimes,
-                )
                 time.sleep(args.interval)
+                now_running = is_game_running()
+                if args.live:
+                    run_extraction(
+                        args.clips_dir, args.output_dir,
+                        appid_filter=args.appid, max_height=args.height,
+                        force=True, sync_delete=args.sync_delete,
+                        mute_chimes=args.mute_ui_chimes,
+                    )
+                elif now_running:
+                    if not was_running:
+                        print("[*] Game launched! Extraction suspended during gameplay.")
+                        was_running = True
+                else:
+                    if was_running:
+                        print("[*] Game closed! Waiting 3s for Steam to finalize clips...")
+                        time.sleep(3)
+                        was_running = False
+                    run_extraction(
+                        args.clips_dir, args.output_dir,
+                        appid_filter=args.appid, max_height=args.height,
+                        force=False, sync_delete=args.sync_delete,
+                        mute_chimes=args.mute_ui_chimes,
+                    )
         except KeyboardInterrupt:
             print("\nWatcher stopped.")
     else:

@@ -1,11 +1,11 @@
 [Unit]
-Description=Steam Instant-Clip Mouse Button Trigger (BTN_EXTRA -> KEY_F19)
-After=ydotoold.service graphical-session.target
+Description=Steam Instant-Clip Mouse Button Trigger (BTN_EXTRA -> Direct Buffer / Hotkey)
+After=graphical-session.target
 Wants=ydotoold.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/steam-clip-button
+ExecStart=%h/.local/bin/steam-clip-button --mode auto
 Restart=always
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1
