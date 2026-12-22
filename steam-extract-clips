@@ -105,18 +105,50 @@ def is_game_running() -> bool:
     return False
 
 
-def get_game_name(appid: str) -> str:
-    manifest = os.path.join(STEAMAPPS, f"appmanifest_{appid}.acf")
-    if os.path.exists(manifest):
+def discover_steam_library_dirs() -> list[str]:
+    dirs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
         try:
-            with open(manifest, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if '"name"' in line:
-                        parts = line.split('"')
-                        if len(parts) >= 4:
-                            return parts[3]
-        except Exception:
-            pass
+            key = os.path.realpath(p)
+        except OSError:
+            key = p
+        if key not in seen and os.path.isdir(p):
+            seen.add(key)
+            dirs.append(p)
+
+    _add(STEAMAPPS)
+    for base in (
+        os.path.expanduser("~/.local/share/Steam/steamapps"),
+        os.path.expanduser("~/.steam/steam/steamapps"),
+    ):
+        _add(base)
+        vdf = os.path.join(base, "libraryfolders.vdf")
+        if os.path.isfile(vdf):
+            try:
+                text = Path(vdf).read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+                    raw_path = m.group(1).replace("\\\\", "/")
+                    _add(os.path.join(os.path.expanduser(raw_path), "steamapps"))
+            except OSError:
+                pass
+    return dirs
+
+
+def get_game_name(appid: str) -> str:
+    for sa_dir in discover_steam_library_dirs():
+        manifest = os.path.join(sa_dir, f"appmanifest_{appid}.acf")
+        if os.path.exists(manifest):
+            try:
+                with open(manifest, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if '"name"' in line:
+                            parts = line.split('"')
+                            if len(parts) >= 4:
+                                return parts[3]
+            except Exception:
+                pass
     return f"App_{appid}"
 
 
@@ -388,7 +420,12 @@ def run_extraction(
         return 0
 
     try:
-        os.makedirs(output_dir, exist_ok=True)
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError as exc:
+            if not quiet:
+                print(f"[-] Output directory temporarily unavailable ({output_dir}): {exc}", file=sys.stderr)
+            return -1
         cleanup_stale_tmp_exports(output_dir)
         hist_path = history_file_for(output_dir)
         history = load_history(hist_path)
@@ -416,6 +453,10 @@ def run_extraction(
         if extracted_count == 0 and not quiet:
             print("All matching clips are already extracted or skipped.")
         return extracted_count
+    except OSError as exc:
+        if not quiet:
+            print(f"[-] Transient I/O error during extraction: {exc}", file=sys.stderr)
+        return -1
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -442,26 +483,33 @@ def main():
     if args.watch:
         print(f"[*] Watching {args.clips_dir} -> {args.output_dir}")
         was_running = is_game_running()
-        if args.live or not was_running:
-            run_extraction(
+        storage_unavailable = False
+
+        def _watch_extract(force_flag: bool) -> None:
+            nonlocal storage_unavailable
+            rc = run_extraction(
                 args.clips_dir, args.output_dir,
                 appid_filter=args.appid, max_height=args.height,
-                force=args.live, sync_delete=args.sync_delete,
+                force=force_flag, sync_delete=args.sync_delete,
                 mute_chimes=args.mute_ui_chimes,
                 quiet=True,
             )
+            if rc < 0:
+                if not storage_unavailable:
+                    print(f"[-] Storage temporarily unavailable ({args.output_dir}); waiting to recover...", flush=True)
+                    storage_unavailable = True
+            elif storage_unavailable:
+                print(f"[*] Storage recovered ({args.output_dir}); resuming watch.", flush=True)
+                storage_unavailable = False
+
+        if args.live or not was_running:
+            _watch_extract(args.live)
         try:
             while True:
                 time.sleep(args.interval)
                 now_running = is_game_running()
                 if args.live:
-                    run_extraction(
-                        args.clips_dir, args.output_dir,
-                        appid_filter=args.appid, max_height=args.height,
-                        force=True, sync_delete=args.sync_delete,
-                        mute_chimes=args.mute_ui_chimes,
-                        quiet=True,
-                    )
+                    _watch_extract(True)
                 elif now_running:
                     if not was_running:
                         print("[*] Game launched! Extraction suspended during gameplay.")
@@ -471,13 +519,7 @@ def main():
                         print("[*] Game closed! Waiting 3s for Steam to finalize clips...")
                         time.sleep(3)
                         was_running = False
-                    run_extraction(
-                        args.clips_dir, args.output_dir,
-                        appid_filter=args.appid, max_height=args.height,
-                        force=False, sync_delete=args.sync_delete,
-                        mute_chimes=args.mute_ui_chimes,
-                        quiet=True,
-                    )
+                    _watch_extract(False)
         except KeyboardInterrupt:
             print("\nWatcher stopped.")
     else:
