@@ -473,22 +473,30 @@ def main():
     parser.add_argument("--interval", "-i", type=int, default=5, help="Watch check interval in seconds (default: 5)")
     parser.add_argument("--appid", default=None, help="Only extract clips for a specific Steam AppID (e.g. 282440)")
     parser.add_argument("--height", type=int, default=1440, help="Target max height before NVENC downscale (0 = copy native)")
-    parser.add_argument("--clips-dir", default=discover_default_clips_dir(), help="Steam clips directory")
+    parser.add_argument("--clips-dir", default=None, help="Steam clips directory (auto-discovered dynamically if omitted)")
     parser.add_argument("--output-dir", default=discover_default_output_dir(), help="Exported MP4 directory")
     parser.add_argument("--sync-delete", action="store_true", help="Delete raw Steam clip folder if exported MP4 was deleted")
     parser.add_argument("--reextract", action="store_true", help="Ignore history and re-extract")
     parser.add_argument("--mute-ui-chimes", action="store_true", help="Replace Steam recording toast .wav files with silent WAVs")
     args = parser.parse_args()
 
+    pinned_clips_dir = args.clips_dir
+    active_clips_dir = pinned_clips_dir or discover_default_clips_dir()
+
     if args.watch:
-        print(f"[*] Watching {args.clips_dir} -> {args.output_dir}")
+        print(f"[*] Watching {active_clips_dir} -> {args.output_dir}", flush=True)
         was_running = is_game_running()
         storage_unavailable = False
 
         def _watch_extract(force_flag: bool) -> None:
-            nonlocal storage_unavailable
+            nonlocal storage_unavailable, active_clips_dir
+            if not pinned_clips_dir:
+                resolved = discover_default_clips_dir()
+                if resolved != active_clips_dir:
+                    active_clips_dir = resolved
+                    print(f"[+] Updated active clips watch path -> {active_clips_dir}", flush=True)
             rc = run_extraction(
-                args.clips_dir, args.output_dir,
+                active_clips_dir, args.output_dir,
                 appid_filter=args.appid, max_height=args.height,
                 force=force_flag, sync_delete=args.sync_delete,
                 mute_chimes=args.mute_ui_chimes,
@@ -524,7 +532,7 @@ def main():
             print("\nWatcher stopped.")
     else:
         run_extraction(
-            args.clips_dir, args.output_dir,
+            active_clips_dir, args.output_dir,
             appid_filter=args.appid, max_height=args.height,
             force=args.force, force_reextract=args.reextract,
             sync_delete=args.sync_delete, mute_chimes=args.mute_ui_chimes,

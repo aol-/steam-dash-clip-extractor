@@ -94,8 +94,8 @@ def is_target_process_running(targets: set[str]) -> bool:
     return False
 
 
-def discover_steam_recording_root() -> Path | None:
-    """Auto-discover Steam Game Recording root from localconfig.vdf BackgroundRecordPath or userdata."""
+def get_configured_background_record_path() -> Path | None:
+    """Return Steam's configured BackgroundRecordPath from localconfig.vdf even if unmounted."""
     vdf_paths = sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/config/localconfig.vdf")))
     for vdf in vdf_paths:
         try:
@@ -104,9 +104,40 @@ def discover_steam_recording_root() -> Path | None:
             continue
         m = re.search(r'"BackgroundRecordPath"\s+"([^"]+)"', text)
         if m:
-            candidate = Path(os.path.expanduser(m.group(1)))
-            if candidate.is_dir():
-                return candidate
+            raw = m.group(1).strip()
+            if raw:
+                return Path(os.path.expanduser(raw))
+    return None
+
+
+def detect_steam_unmounted_session_error() -> str | None:
+    """Check if the current Steam session stopped Game Recording because BackgroundRecordPath was missing."""
+    stream_log = Path(os.path.expanduser("~/.local/share/Steam/logs/streaming_log.txt"))
+    if not stream_log.is_file():
+        return None
+    try:
+        text = stream_log.read_text(encoding="utf-8", errors="ignore")
+        marker = "Client version:"
+        idx = text.rfind(marker)
+        tail = text[idx:] if idx != -1 else text[-12000:]
+        for line in reversed(tail.splitlines()):
+            low = line.lower()
+            if (
+                "stopping recording: file not found" in low
+                or "failed to create timeline folder" in low
+                or "failed to open recording folder" in low
+            ):
+                return line.strip()
+    except OSError:
+        pass
+    return None
+
+
+def discover_steam_recording_root() -> Path | None:
+    """Auto-discover Steam Game Recording root from localconfig.vdf BackgroundRecordPath or userdata."""
+    configured = get_configured_background_record_path()
+    if configured and configured.is_dir():
+        return configured
 
     udata_dirs = sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/gamerecordings")))
     for udir in udata_dirs:
@@ -114,6 +145,25 @@ def discover_steam_recording_root() -> Path | None:
         if candidate.is_dir():
             return candidate
     return None
+
+
+_last_resolved_dirs: tuple[str, str] | None = None
+
+
+def resolve_runtime_dirs(args) -> tuple[Path, Path]:
+    """Resolve video_dir and clips_dir dynamically unless explicitly pinned on the CLI."""
+    global _last_resolved_dirs
+    v_dir = Path(os.path.expanduser(args.video_dir)) if args.video_dir else Path(discover_default_video_dir())
+    c_dir = Path(os.path.expanduser(args.clips_dir)) if args.clips_dir else Path(discover_default_clips_dir())
+    pair = (str(v_dir), str(c_dir))
+    if _last_resolved_dirs is not None and pair != _last_resolved_dirs:
+        print(
+            f"[{time.strftime('%H:%M:%S')}] Updated recording paths after storage change: "
+            f"video_dir={v_dir}, clips_dir={c_dir}",
+            flush=True,
+        )
+    _last_resolved_dirs = pair
+    return v_dir, c_dir
 
 
 def discover_default_video_dir() -> str:
@@ -333,6 +383,15 @@ def describe_buffer_failure(
     max_buffer_age: float,
 ) -> tuple[str, str, bool]:
     """Build detailed (log_msg, toast_msg, is_conflict) when target recording buffer is missing or stale."""
+    cfg_root = get_configured_background_record_path()
+    if cfg_root is not None and not cfg_root.is_dir():
+        return (
+            f"Configured Steam BackgroundRecordPath '{cfg_root}' is missing/unmounted — "
+            f"mount storage and relaunch target game or toggle Steam Game Recording.",
+            f"Recording storage unmounted ({cfg_root})",
+            True,
+        )
+
     conflict_dir, conflict_appid, conflict_mtime = find_conflicting_active_bg_dir(
         video_dir, appid, max_buffer_age,
     )
@@ -350,6 +409,16 @@ def describe_buffer_failure(
         toast_msg = f"Steam is recording {label} — close it or disable its Game Recording"
         return log_msg, toast_msg, True
 
+    if active_bg is None or (max_buffer_age > 0 and (time.time() - bg_mtime) > max_buffer_age):
+        session_err = detect_steam_unmounted_session_error()
+        if session_err:
+            return (
+                f"Steam launched while recording storage was unavailable ({session_err}) — "
+                f"relaunch game or toggle Steam Game Recording Off/On to start a new live buffer.",
+                "Steam started while storage was unmounted — relaunch game or toggle Steam Game Recording",
+                True,
+            )
+
     if active_bg is None:
         return (
             f"No active live buffer found in {video_dir} (appid={appid or 'any'}).",
@@ -365,10 +434,13 @@ def describe_buffer_failure(
 
 
 def run_diagnose(video_dir: Path, clips_dir: Path, appid: str | None, max_buffer_age: float) -> int:
-    """Print live Steam Game Recording buffer diagnostics and any single-slot conflicts."""
+    """Print live Steam Game Recording buffer diagnostics and any single-slot or mount conflicts."""
     target_name = resolve_steam_app_name(appid) if appid else None
     target_label = f"{target_name} ({appid})" if target_name else (appid or "any")
+    cfg_root = get_configured_background_record_path()
     print(f"Target AppID   : {target_label}")
+    if cfg_root is not None:
+        print(f"Configured root: {cfg_root} ({'MOUNTED/OK' if cfg_root.is_dir() else 'UNMOUNTED/MISSING'})")
     print(f"Video buffer   : {video_dir} ({'OK' if video_dir.is_dir() else 'MISSING'})")
     print(f"Clips output   : {clips_dir} ({'OK' if clips_dir.is_dir() else 'MISSING'})")
 
@@ -383,6 +455,15 @@ def run_diagnose(video_dir: Path, clips_dir: Path, appid: str | None, max_buffer
             return 0
     else:
         print("Target buffer  : NONE")
+
+    if cfg_root is not None and not cfg_root.is_dir():
+        print(f"Storage error  : Configured BackgroundRecordPath {cfg_root} is not mounted/accessible.")
+        print("Resolution     : Mount the recording drive and relaunch your game (or toggle Steam Game Recording).")
+    else:
+        session_err = detect_steam_unmounted_session_error()
+        if session_err:
+            print(f"Session error  : {session_err}")
+            print("Resolution     : Storage is now mounted, but Steam disabled recording earlier in this session — relaunch your game or toggle Background Recording Off -> On in Steam -> Settings -> Game Recording.")
 
     conflict_dir, conflict_appid, conflict_mtime = find_conflicting_active_bg_dir(
         video_dir, appid, max_buffer_age,
@@ -400,7 +481,10 @@ def run_diagnose(video_dir: Path, clips_dir: Path, appid: str | None, max_buffer
             lines = stream_log.read_text(encoding="utf-8", errors="ignore").splitlines()
             hits = [
                 ln.strip() for ln in lines
-                if "Game Recording -" in ln and (not appid or str(appid) in ln or "failed" in ln.lower() or "Already" in ln)
+                if (
+                    "Game Recording -" in ln
+                    or "stopping recording:" in ln.lower()
+                ) and (not appid or str(appid) in ln or "failed" in ln.lower() or "Already" in ln or "stopping recording" in ln.lower())
             ][-5:]
             if hits:
                 print("Steam log hints:")
@@ -752,8 +836,7 @@ def trigger_hotkey_clip(
 
 def handle_button_trigger(args, key_code: int) -> None:
     """Dispatch trigger to live-buffer capture or ydotool hotkey based on mode."""
-    video_dir = Path(args.video_dir)
-    clips_dir = Path(args.clips_dir)
+    video_dir, clips_dir = resolve_runtime_dirs(args)
 
     if args.mode in ("auto", "buffer"):
         active_bg, bg_mtime = find_active_bg_dir(video_dir, args.appid)
@@ -855,13 +938,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--video-dir",
-        default=discover_default_video_dir(),
-        help="Path to Steam live recording video/ buffer directory",
+        default=None,
+        help="Path to Steam live recording video/ buffer directory (auto-discovered dynamically if omitted)",
     )
     parser.add_argument(
         "--clips-dir",
-        default=discover_default_clips_dir(),
-        help="Path to output Steam clip_* directory",
+        default=None,
+        help="Path to output Steam clip_* directory (auto-discovered dynamically if omitted)",
     )
     parser.add_argument(
         "--button",
@@ -973,13 +1056,15 @@ def main() -> int:
     if args.list_mice:
         return list_all_mice(button_code, args.button)
 
+    video_dir, clips_dir = resolve_runtime_dirs(args)
+
     if args.diagnose:
-        return run_diagnose(Path(args.video_dir), Path(args.clips_dir), args.appid, args.max_buffer_age)
+        return run_diagnose(video_dir, clips_dir, args.appid, args.max_buffer_age)
 
     if args.test_capture:
         out = capture_live_buffer_clip(
-            Path(args.video_dir),
-            Path(args.clips_dir),
+            video_dir,
+            clips_dir,
             args.appid,
             args.duration,
             0.0,
@@ -997,13 +1082,13 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_signal)
 
     if args.mode in ("auto", "buffer"):
-        cleanup_stale_staging_dirs(Path(args.clips_dir))
+        cleanup_stale_staging_dirs(clips_dir)
 
     print(
         f"steam-clip-button active: mode={args.mode}, button={args.button}, "
         f"process={sorted(targets) if targets else 'any'}, appid={args.appid or 'any'}, "
         f"notify={args.notify} ({args.notify_urgency}, {args.notify_timeout}s), "
-        f"video_dir={args.video_dir}, clips_dir={args.clips_dir}",
+        f"video_dir={video_dir}, clips_dir={clips_dir}",
         flush=True,
     )
 
