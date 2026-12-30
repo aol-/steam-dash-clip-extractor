@@ -612,5 +612,394 @@ class TestDiagnosticsCli(unittest.TestCase):
             self.assertTrue(doc_data["healthy"])
 
 
+class TestListSessionsAndVerifyClips(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ext = _load_script_module("steam_extract_clips_v112", EXTRACTOR_PATH)
+
+    def test_list_sessions_readonly_health_duration_and_filtering(self):
+        with tempfile.TemporaryDirectory(prefix="sde_sess_") as td:
+            root = Path(td)
+            rec_root = root / "steam_recordings"
+            out_dir = root / "exported"
+            out_dir.mkdir()
+
+            # 1. Healthy live background session for app 282440 (3x 3s = 9s)
+            bg_ok = rec_root / "video" / "bg_282440_20261230_120000"
+            bg_ok.mkdir(parents=True)
+            (bg_ok / "session.mpd").write_text(_sample_dynamic_mpd(timescale=1000, duration=3000), encoding="utf-8")
+            (bg_ok / "init-stream0.m4s").write_bytes(_make_valid_init_m4s())
+            (bg_ok / "init-stream1.m4s").write_bytes(_make_valid_init_m4s())
+            for i in (1, 2, 3):
+                (bg_ok / f"chunk-stream0-{i:05d}.m4s").write_bytes(_make_valid_chunk_m4s())
+                (bg_ok / f"chunk-stream1-{i:05d}.m4s").write_bytes(_make_valid_chunk_m4s())
+
+            # 2. Degraded saved clip for app 282440 (1 corrupt video chunk, 1 valid chunk)
+            clip_deg = rec_root / "clips" / "clip_282440_20261230_121000" / "video" / "bg_282440_sub"
+            clip_deg.mkdir(parents=True)
+            (clip_deg / "session.mpd").write_text(_sample_dynamic_mpd(timescale=1000, duration=2000), encoding="utf-8")
+            (clip_deg / "init-stream0.m4s").write_bytes(_make_valid_init_m4s())
+            (clip_deg / "init-stream1.m4s").write_bytes(_make_valid_init_m4s())
+            (clip_deg / "chunk-stream0-00001.m4s").write_bytes(_make_valid_chunk_m4s())
+            (clip_deg / "chunk-stream0-00002.m4s").write_bytes(b"\x00\x00\x00\xffmoof")
+            (clip_deg / "chunk-stream1-00001.m4s").write_bytes(_make_valid_chunk_m4s())
+
+            # 3. Corrupt background session for app 730 (missing session.mpd)
+            bg_bad = rec_root / "video" / "bg_730_20261230_122000"
+            bg_bad.mkdir(parents=True)
+
+            env = dict(os.environ, STEAM_EXTRACT_LOCK_FILE=str(root / "lock"), STEAM_CLIPS_NO_NOTIFY="1")
+            res = subprocess.run(
+                [
+                    sys.executable, str(EXTRACTOR_PATH),
+                    "--list-sessions", "--json",
+                    "--record-root", str(rec_root),
+                    "--output-dir", str(out_dir),
+                ],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            data = json.loads(res.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["version"], "1.12.0")
+            self.assertEqual(data["counts"]["total"], 3)
+            self.assertEqual(data["counts"]["background"], 2)
+            self.assertEqual(data["counts"]["clips"], 1)
+            self.assertEqual(data["counts"]["healthy"], 1)
+            self.assertEqual(data["counts"]["degraded"], 1)
+            self.assertEqual(data["counts"]["corrupt"], 1)
+            self.assertAlmostEqual(data["total_duration_sec"], 11.0, places=2)
+
+            by_id = {s["session_id"]: s for s in data["sessions"]}
+            self.assertEqual(by_id["bg_282440_20261230_120000"]["health"], "healthy")
+            self.assertEqual(by_id["bg_282440_20261230_120000"]["segments"]["video_valid"], 3)
+            self.assertAlmostEqual(by_id["bg_282440_20261230_120000"]["total_duration_sec"], 9.0)
+            self.assertEqual(by_id["clip_282440_20261230_121000"]["health"], "degraded")
+            self.assertEqual(by_id["clip_282440_20261230_121000"]["segments"]["video_corrupt"], 1)
+            self.assertEqual(by_id["bg_730_20261230_122000"]["health"], "corrupt")
+            self.assertFalse(by_id["bg_730_20261230_122000"]["mpd_present"])
+
+            # Strictly read-only: zero exported MP4s, zero history file, zero lock file
+            self.assertEqual(list(out_dir.glob("*")), [])
+            self.assertFalse((root / ".extracted_history.json").exists())
+            self.assertFalse((root / "lock").exists())
+
+            # --appid filter narrows enumeration cleanly
+            res_f = subprocess.run(
+                [
+                    sys.executable, str(EXTRACTOR_PATH),
+                    "--list-sessions", "--json",
+                    "--record-root", str(rec_root),
+                    "--appid", "730",
+                ],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            fdata = json.loads(res_f.stdout)
+            self.assertEqual(fdata["counts"]["total"], 1)
+            self.assertEqual(fdata["sessions"][0]["appid"], "730")
+
+            # Also verify human-readable text output works cleanly
+            res_txt = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--list-sessions", "--record-root", str(rec_root)],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("Recording Sessions:", res_txt.stdout)
+            self.assertIn("bg_282440_20261230_120000", res_txt.stdout)
+
+            # Missing explicit --record-root returns exit 1 with structured JSON error
+            res_miss = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--list-sessions", "--json", "--record-root", str(root / "nope")],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(res_miss.returncode, 1)
+            self.assertFalse(json.loads(res_miss.stdout)["ok"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
+    def test_verify_clips_isobmff_streams_drift_and_cli_flags(self):
+        with tempfile.TemporaryDirectory(prefix="sde_verify_") as td:
+            root = Path(td)
+            clips_dir = root / "clips_mp4"
+            clips_dir.mkdir()
+
+            # 1. Valid synchronized A/V clip (3.0s video + 3.0s audio)
+            good_mp4 = clips_dir / "01_good.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=3:size=160x90:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(good_mp4),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+
+            # 2. Valid clip with intentional A/V duration drift (4.0s video + 2.0s audio -> ~2.0s drift!)
+            drift_mp4 = clips_dir / "02_drift.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=4:size=160x90:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=48000",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(drift_mp4),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+
+            # 3. Video-only clip (missing audio stream)
+            vo_mp4 = clips_dir / "03_video_only.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=2:size=160x90:rate=30",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-an", "-movflags", "+faststart", str(vo_mp4),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+
+            # 4. Pure-Python fallback check on good_mp4 & drift_mp4 without ffprobe
+            fb_good = self.ext.verify_mp4_clip(good_mp4, use_ffprobe=False)
+            self.assertTrue(fb_good["ok"])
+            self.assertEqual(fb_good["probe_backend"], "isobmff_fallback")
+            self.assertEqual(fb_good["streams"]["video"], 1)
+            self.assertEqual(fb_good["streams"]["audio"], 1)
+            self.assertTrue(fb_good["isobmff"]["faststart"])
+
+            fb_drift = self.ext.verify_mp4_clip(drift_mp4, max_drift_sec=0.5, use_ffprobe=False)
+            self.assertTrue(fb_drift["ok"])
+            self.assertGreater(fb_drift["streams"]["av_drift_sec"], 1.5)
+            self.assertTrue(any(w.startswith("av_duration_drift:") for w in fb_drift["warnings"]))
+
+            # Single-file CLI --verify-clips on good_mp4 exits 0
+            r_good = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(good_mp4), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            gd = json.loads(r_good.stdout)
+            self.assertTrue(gd["ok"])
+            self.assertEqual(gd["counts"]["valid"], 1)
+            self.assertEqual(gd["counts"]["drift_warnings"], 0)
+
+            # Single-file CLI --verify-clips on drift_mp4 exits 0 with drift warning
+            r_drift = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(drift_mp4), "--max-drift", "0.5", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            dd = json.loads(r_drift.stdout)
+            self.assertTrue(dd["ok"])
+            self.assertEqual(dd["counts"]["drift_warnings"], 1)
+
+            # Video-only clip fails by default (missing_audio_stream), passes with --allow-video-only
+            r_vo = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(vo_mp4), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_vo.returncode, 1)
+            self.assertIn("missing_audio_stream", json.loads(r_vo.stdout)["clips"][0]["errors"])
+
+            r_vo_ok = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(vo_mp4), "--allow-video-only", "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(r_vo_ok.stdout)["ok"])
+
+            # 5. Add corrupt MP4 missing moov + truncated mdat MP4 and audit entire directory
+            no_moov = clips_dir / "04_no_moov.mp4"
+            no_moov.write_bytes(_make_box(b"ftyp", b"isom\x00\x00\x02\x00") + _make_box(b"mdat", b"\x00" * 32))
+            trunc_mp4 = clips_dir / "05_truncated.mp4"
+            trunc_mp4.write_bytes(_make_box(b"ftyp", b"isom\x00\x00\x02\x00") + struct.pack(">I4s", 5000, b"mdat") + b"\x00" * 12)
+            # Hidden temp export is reported as orphaned_tmp_files, not audited as an exported clip
+            (clips_dir / ".tmp_interrupted.mp4").write_bytes(b"partial")
+
+            # Also verify default target via --output-dir when --verify-clips has no DIR argument
+            r_dir = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", "--output-dir", str(clips_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_dir.returncode, 1)
+            dir_data = json.loads(r_dir.stdout)
+            self.assertFalse(dir_data["ok"])
+            self.assertEqual(dir_data["counts"]["total"], 5)
+            self.assertEqual(dir_data["counts"]["valid"], 2)   # good + drift
+            self.assertEqual(dir_data["counts"]["invalid"], 3)  # video_only + no_moov + truncated
+            self.assertEqual(dir_data["counts"]["drift_warnings"], 1)
+            self.assertEqual(dir_data["orphaned_tmp_files"], [".tmp_interrupted.mp4"])
+
+            by_name = {c["filename"]: c for c in dir_data["clips"]}
+            self.assertIn("missing_moov_box", by_name["04_no_moov.mp4"]["errors"])
+            self.assertTrue(any("truncated_box:mdat" in e for e in by_name["05_truncated.mp4"]["errors"]))
+
+            # Also verify human-readable text output works cleanly
+            r_txt = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(clips_dir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_txt.returncode, 1)
+            self.assertIn("Verify Clips: FAIL", r_txt.stdout)
+            self.assertIn("missing_moov_box", r_txt.stdout)
+
+            # Missing target directory exits 1 with valid JSON error
+            r_miss = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(root / "missing_dir"), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_miss.returncode, 1)
+            self.assertFalse(json.loads(r_miss.stdout)["ok"])
+
+            # Mutually exclusive modes, orphan mode-specific flags & invalid --max-drift rejected with exit 2
+            for bad_cli in (
+                [sys.executable, str(EXTRACTOR_PATH), "--list-sessions", "--status"],
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", "--doctor"],
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", "--max-drift", "nan"],
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", "--max-drift", "-0.1"],
+                [sys.executable, str(EXTRACTOR_PATH), "--json"],
+                [sys.executable, str(EXTRACTOR_PATH), "--record-root", str(root)],
+                [sys.executable, str(EXTRACTOR_PATH), "--max-drift", "0.2"],
+                [sys.executable, str(EXTRACTOR_PATH), "--allow-video-only"],
+            ):
+                rb = subprocess.run(bad_cli, capture_output=True, text=True)
+                self.assertEqual(rb.returncode, 2, f"Expected exit 2 for {bad_cli}, got {rb.returncode}")
+
+            # Explicit empty string --verify-clips "" must fail cleanly (NOT silently scan --output-dir)
+            r_empty = subprocess.run(
+                [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", "", "--output-dir", str(clips_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_empty.returncode, 1)
+            ed = json.loads(r_empty.stdout)
+            self.assertFalse(ed["ok"])
+            self.assertIn("empty", ed["error"].lower())
+
+    def test_wave4_cycle2_edge_cases_brackets_permissions_symlinks_and_mdhd(self):
+        with tempfile.TemporaryDirectory(prefix="sde_c2_") as td:
+            root = Path(td)
+
+            # 1. Glob metacharacters in ancestor path (`rec[1]`) must NOT break clip session discovery
+            rec_bracket = root / "rec[1]"
+            clip_seg = rec_bracket / "clips" / "clip_282440_20261230_140000" / "video" / "bg_282440_x"
+            clip_seg.mkdir(parents=True)
+            (clip_seg / "session.mpd").write_text(_sample_dynamic_mpd(timescale=1000, duration=3000), encoding="utf-8")
+            (clip_seg / "init-stream0.m4s").write_bytes(_make_valid_init_m4s())
+            (clip_seg / "init-stream1.m4s").write_bytes(_make_valid_init_m4s())
+            (clip_seg / "chunk-stream0-00001.m4s").write_bytes(_make_valid_chunk_m4s())
+            (clip_seg / "chunk-stream1-00001.m4s").write_bytes(_make_valid_chunk_m4s())
+
+            # Also test combining distinct --record-root and --clips-dir
+            other_root = root / "other_rec"
+            other_clip_seg = other_root / "clips" / "clip_730_20261230_140500" / "video" / "bg_730_x"
+            other_clip_seg.mkdir(parents=True)
+            (other_clip_seg / "session.mpd").write_text(_sample_dynamic_mpd(timescale=1000, duration=3000), encoding="utf-8")
+            (other_clip_seg / "init-stream0.m4s").write_bytes(_make_valid_init_m4s())
+            (other_clip_seg / "chunk-stream0-00001.m4s").write_bytes(_make_valid_chunk_m4s())
+
+            r_br = subprocess.run(
+                [
+                    sys.executable, str(EXTRACTOR_PATH),
+                    "--list-sessions", "--json",
+                    "--record-root", str(rec_bracket),
+                    "--clips-dir", str(other_root / "clips"),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            br_data = json.loads(r_br.stdout)
+            self.assertTrue(br_data["ok"])
+            self.assertEqual(len(br_data["roots_scanned"]), 2)
+            by_id = {s["session_id"]: s for s in br_data["sessions"]}
+            self.assertTrue(by_id["clip_282440_20261230_140000"]["mpd_present"])
+            self.assertEqual(by_id["clip_282440_20261230_140000"]["health"], "healthy")
+            self.assertEqual(by_id["clip_282440_20261230_140000"]["root"], str(rec_bracket))
+            self.assertEqual(by_id["clip_730_20261230_140500"]["root"], str(other_root))
+
+            # 2. ISO 14496-12 §8.4.2 all-ones mdhd duration (0xFFFFFFFF v0 / 0xFFFFFFFFFFFFFFFF v1) -> None
+            def _make_trak(handler: bytes, mdhd_payload: bytes) -> bytes:
+                hdlr = _make_box(b"hdlr", b"\x00" * 8 + handler + b"\x00" * 12)
+                mdhd = _make_box(b"mdhd", mdhd_payload)
+                return _make_box(b"trak", _make_box(b"mdia", mdhd + hdlr))
+
+            mdhd_v0_undet = struct.pack(">BBBBIIII", 0, 0, 0, 0, 0, 0, 1000, 0xFFFFFFFF) + b"\x00\x00\x00\x00"
+            mdhd_v1_undet = struct.pack(">BBBBQQIQ", 1, 0, 0, 0, 0, 0, 48000, 0xFFFFFFFFFFFFFFFF) + b"\x00\x00\x00\x00"
+            undet_mp4 = root / "undetermined_mdhd.mp4"
+            undet_mp4.write_bytes(
+                _make_box(b"ftyp", b"isom\x00\x00\x02\x00")
+                + _make_box(b"moov", _make_trak(b"vide", mdhd_v0_undet) + _make_trak(b"soun", mdhd_v1_undet))
+                + _make_box(b"mdat", b"\x00" * 32)
+            )
+            undet_res = self.ext.verify_mp4_clip(undet_mp4, use_ffprobe=False)
+            self.assertTrue(undet_res["ok"])
+            self.assertIsNone(undet_res["streams"]["video_duration_sec"])
+            self.assertIsNone(undet_res["streams"]["audio_duration_sec"])
+            self.assertIsNone(undet_res["streams"]["av_drift_sec"])
+            self.assertEqual(undet_res["warnings"], [])
+
+            # 3. fMP4 with mdhd.duration == 0 + ffprobe stream duration "N/A" & format.duration "5.0"
+            mdhd_v0_zero = struct.pack(">BBBBIIII", 0, 0, 0, 0, 0, 0, 1000, 0) + b"\x00\x00\x00\x00"
+            zero_mdhd_mp4 = root / "fmp4_zero_mdhd.mp4"
+            zero_mdhd_mp4.write_bytes(
+                _make_box(b"ftyp", b"isom\x00\x00\x02\x00")
+                + _make_box(b"moov", _make_trak(b"vide", mdhd_v0_zero) + _make_trak(b"soun", mdhd_v0_zero))
+                + _make_box(b"mdat", b"\x00" * 32)
+            )
+            fake_probe = mock.Mock(
+                returncode=0,
+                stdout=json.dumps({
+                    "format": {"duration": "5.0"},
+                    "streams": [
+                        {"index": 0, "codec_type": "video", "duration": "N/A"},
+                        {"index": 1, "codec_type": "audio", "duration": "N/A"},
+                    ],
+                }),
+                stderr="",
+            )
+            with mock.patch.object(self.ext.shutil, "which", return_value="/usr/bin/ffprobe"), \
+                 mock.patch.object(self.ext.subprocess, "run", return_value=fake_probe):
+                zm_res = self.ext.verify_mp4_clip(zero_mdhd_mp4, use_ffprobe=True)
+            self.assertTrue(zm_res["ok"], zm_res)
+            self.assertEqual(zm_res["errors"], [])
+            self.assertAlmostEqual(zm_res["streams"]["video_duration_sec"], 5.0)
+            self.assertAlmostEqual(zm_res["streams"]["audio_duration_sec"], 5.0)
+
+            # 4. Broken .mp4 symlink inside target dir must be flagged invalid (not silently skipped)
+            sym_dir = root / "sym_clips"
+            sym_dir.mkdir()
+            (sym_dir / "dangling.mp4").symlink_to(root / "does_not_exist.mp4")
+            sym_rep = self.ext.verify_clips_target(sym_dir, use_ffprobe=False)
+            self.assertFalse(sym_rep["ok"])
+            self.assertEqual(sym_rep["counts"]["total"], 1)
+            self.assertEqual(sym_rep["counts"]["invalid"], 1)
+            self.assertIn("broken_symlink", sym_rep["clips"][0]["errors"])
+
+            # 5. Unreadable chmod 000 directories return structured JSON + exit 1 (no traceback)
+            if os.geteuid() != 0:
+                locked_rec = root / "locked_rec"
+                locked_vid = locked_rec / "video"
+                locked_vid.mkdir(parents=True)
+                locked_clips = root / "locked_clips"
+                locked_clips.mkdir()
+                os.chmod(locked_vid, 0o000)
+                os.chmod(locked_clips, 0o000)
+                try:
+                    rl1 = subprocess.run(
+                        [sys.executable, str(EXTRACTOR_PATH), "--list-sessions", "--json", "--record-root", str(locked_rec)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(rl1.returncode, 1)
+                    ld1 = json.loads(rl1.stdout)
+                    self.assertFalse(ld1["ok"])
+                    self.assertTrue(ld1["errors"])
+
+                    rl2 = subprocess.run(
+                        [sys.executable, str(EXTRACTOR_PATH), "--verify-clips", str(locked_clips), "--json"],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(rl2.returncode, 1)
+                    ld2 = json.loads(rl2.stdout)
+                    self.assertFalse(ld2["ok"])
+                    self.assertIn("Cannot read target directory", ld2["error"])
+                finally:
+                    os.chmod(locked_vid, 0o755)
+                    os.chmod(locked_clips, 0o755)
+
+
 if __name__ == "__main__":
     unittest.main()

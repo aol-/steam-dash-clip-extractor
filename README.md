@@ -15,7 +15,10 @@ Extracts clean `.mp4` videos from Steam's native Game Recording `clip_*` folders
 - Muxes valid `init-stream*.m4s` + `chunk-stream*.m4s` directly into clean faststart `.mp4` files (zero FFmpeg DASH warnings) with atomic `os.replace` finalization and optional NVENC downscaling (`--height 1440`, `--height 0` for native).
 - Runs as a background `--watch` service that suspends while games are running (zero CPU/NVENC contention mid-match), or processes clips immediately on capture (`--watch --live --interval 1` with `Nice=19` / `IOSchedulingClass=idle` and `.atomic` handoff to skip the 3s settle wait), or triggers on demand (`trigger-clip-extraction --force`).
 - Maintains `.extracted_history.json` atomically (`fsync` + `os.replace`) so clips you delete from the export folder stay deleted.
-- Built-in diagnostics: `--status [--json]` reports pending/extracted/deleted/degraded clip counts, history state, locks, and orphaned temp files; `--doctor [--json]` runs full pre-flight checks on `ffmpeg`/`ffprobe`/NVENC, storage paths, history JSON, and `.m4s` segment integrity.
+- Built-in diagnostics (`v1.12.0`):
+  - `--list-sessions [--record-root <dir>] [--appid <id>] [--json]`: strictly read-only enumeration of discoverable Steam `BackgroundRecordPath` recording sessions (`video/bg_*` background buffers and `clips/clip_*` saved clips) reporting AppID, video/audio segment counts, total duration, and MPD/segment health (`healthy` / `degraded` / `corrupt`) without extracting.
+  - `--verify-clips [<dir>] [--max-drift 0.5] [--allow-video-only] [--json]`: audits extracted `.mp4` clips (defaulting to `--output-dir`, or a single `.mp4` file) for valid ISOBMFF `moov`/`mdat` boxes (O(1)-RAM stream walk), non-zero video/audio stream presence (`ffprobe` with pure-Python `moov`/`trak`/`mdhd`/`hdlr` fallback), and A/V duration drift warnings.
+  - `--status [--json]` reports pending/extracted/deleted/degraded clip counts, history state, locks, and orphaned temp files; `--doctor [--json]` runs full pre-flight checks on `ffmpeg`/`ffprobe`/NVENC, storage paths, history JSON, and `.m4s` segment integrity.
 - Optional `--mute-ui-chimes` stubbing for Steam toast `.wav` sounds and `--no-notify` / `STEAM_CLIPS_NO_NOTIFY=1` for headless operation.
 
 `steam-clip-button` (companion daemon):
@@ -43,9 +46,12 @@ steam-clip-button --mode buffer --appid 282440 --process quakelive_steam --butto
 ## Diagnostics & Testing
 
 ```bash
-# Machine-readable status & pre-flight health checks
+# Machine-readable status, pre-flight doctor, session listing & clip integrity verification
 steam-extract-clips --status --json
 steam-extract-clips --doctor --json
+steam-extract-clips --list-sessions --json
+steam-extract-clips --verify-clips --json
+steam-extract-clips --verify-clips ~/Videos/SteamClips --max-drift 0.25 --json
 steam-clip-button --status --json
 steam-clip-button --doctor --json
 

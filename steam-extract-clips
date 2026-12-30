@@ -8,7 +8,7 @@ Extracts Steam Game Recording clip_* folders (`session.mpd`) into clean MP4 file
   - Tracks extraction history atomically so manually deleted exports stay deleted
   - Optional NVENC 1440p downscaling or lossless stream-copy
   - Optional silent WAV override for Steam UI recording chimes (--mute-ui-chimes)
-  - Built-in `--status [--json]` and `--doctor [--json]` diagnostics
+  - Built-in `--status [--json]`, `--doctor [--json]`, `--list-sessions [--json]`, and `--verify-clips [<dir>] [--json]` diagnostics
 """
 
 import argparse
@@ -16,6 +16,7 @@ import fcntl
 import glob
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -28,8 +29,12 @@ import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 MAX_TIMELINE_ENTRIES = 20000
+MAX_ISOBMFF_BOXES = 100000
+MAX_MOOV_PARSE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_AV_DRIFT_SEC = 0.5
+_VERIFY_DEFAULT_TARGET = object()
 STEAMAPPS = os.environ.get("STEAMAPPS_DIR", os.path.expanduser("~/.local/share/Steam/steamapps"))
 STEAM_SOUNDS_DIR = os.path.expanduser("~/.local/share/Steam/steamui/sounds")
 LOCK_FILE = os.environ.get("STEAM_EXTRACT_LOCK_FILE", "/tmp/steam_extract_clips.lock")
@@ -461,18 +466,76 @@ def reconstruct_segment_timeline(video_seg_dir: str | Path, mpd_text: str | None
 
 
 def get_configured_background_record_path() -> str | None:
-    """Return Steam's configured BackgroundRecordPath from localconfig.vdf even if unmounted."""
+    """Return Steam's first configured BackgroundRecordPath from localconfig.vdf even if unmounted."""
+    paths = discover_all_background_record_paths()
+    return paths[0] if paths else None
+
+
+def discover_all_background_record_paths() -> list[str]:
+    """Return all configured BackgroundRecordPath entries across Steam userdata localconfig.vdf files."""
+    found: list[str] = []
+    seen: set[str] = set()
     for vdf in sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/config/localconfig.vdf"))):
         try:
             text = Path(vdf).read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        m = re.search(r'"BackgroundRecordPath"\s+"([^"]+)"', text)
-        if m:
+        for m in re.finditer(r'"BackgroundRecordPath"\s+"([^"]+)"', text):
             raw = m.group(1).strip()
-            if raw:
-                return os.path.expanduser(raw)
-    return None
+            if not raw:
+                continue
+            expanded = os.path.expanduser(raw)
+            key = os.path.realpath(expanded) if os.path.exists(expanded) else os.path.abspath(expanded)
+            if key not in seen:
+                seen.add(key)
+                found.append(expanded)
+    return found
+
+
+def discover_recording_roots(
+    record_root: str | None = None,
+    clips_dir: str | None = None,
+) -> list[str]:
+    """
+    Discover Steam Game Recording roots (`BackgroundRecordPath` / `gamerecordings`).
+    When `record_root` and/or `clips_dir` are explicitly supplied, stays strictly scoped to those paths
+    (never leaking host Steam paths into isolated callers/tests).
+    """
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if not p:
+            return
+        expanded = os.path.expanduser(p)
+        key = os.path.realpath(expanded) if os.path.exists(expanded) else os.path.abspath(expanded)
+        if key not in seen:
+            seen.add(key)
+            roots.append(expanded)
+
+    if record_root or clips_dir:
+        if record_root:
+            _add(record_root)
+        if clips_dir:
+            norm = os.path.normpath(os.path.expanduser(clips_dir))
+            _add(os.path.dirname(norm) if os.path.basename(norm) == "clips" else norm)
+        return roots
+
+    env_root = os.environ.get("STEAM_RECORD_ROOT", "").strip()
+    if env_root:
+        _add(env_root)
+    env_clips = os.environ.get("STEAM_CLIPS_DIR", "").strip()
+    if env_clips:
+        norm = os.path.normpath(os.path.expanduser(env_clips))
+        _add(os.path.dirname(norm) if os.path.basename(norm) == "clips" else norm)
+    for cfg_path in discover_all_background_record_paths():
+        _add(cfg_path)
+    for cand in sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/gamerecordings"))):
+        _add(cand)
+    default_root = os.path.expanduser("~/.local/share/Steam/gamerecordings")
+    if os.path.isdir(default_root) or not roots:
+        _add(default_root)
+    return roots
 
 
 def discover_default_clips_dir() -> str:
@@ -743,7 +806,7 @@ def extract_clip(
         mark_clip_extracted(clip_path, out_file, history, hist_path)
         return False
 
-    mpd_candidates = sorted(glob.glob(os.path.join(clip_path, "video", "*", "session.mpd")))
+    mpd_candidates = _find_clip_mpds(clip_path)
     if not mpd_candidates:
         return False
 
@@ -959,7 +1022,7 @@ def inspect_clip_folder(clip_path: str, history: dict, output_dir: str) -> dict:
     else:
         state = "pending"
 
-    mpd_candidates = sorted(glob.glob(os.path.join(clip_path, "video", "*", "session.mpd")))
+    mpd_candidates = _find_clip_mpds(clip_path)
     if not mpd_candidates:
         return {
             "clip": folder_name,
@@ -1203,6 +1266,810 @@ def _print_doctor_text(report: dict) -> None:
         print(f"  [{tag}] {chk['check']}: {chk['detail']}")
 
 
+def _extract_appid_from_name(name: str) -> str:
+    parts = name.split("_")
+    if len(parts) >= 2 and parts[1].isdigit():
+        return parts[1]
+    return parts[1] if len(parts) > 1 and parts[1] else "unknown"
+
+
+def _mpd_timeline_duration_sec(mpd_info: dict) -> float | None:
+    for st in mpd_info.get("streams") or []:
+        if st.get("content_type") == "video" and st.get("timeline") and st.get("timescale", 0) > 0:
+            total_ticks = sum(int(entry.get("d", 0)) for entry in st["timeline"])
+            if total_ticks > 0:
+                return round(total_ticks / st["timescale"], 3)
+    mpd_dur = mpd_info.get("media_presentation_duration_sec")
+    if isinstance(mpd_dur, (int, float)) and math.isfinite(mpd_dur) and mpd_dur >= 0.0:
+        return round(float(mpd_dur), 3)
+    return None
+
+
+def _dir_media_stats(seg_dir: Path) -> tuple[int, float]:
+    total_bytes = 0
+    latest_mtime = 0.0
+    if not seg_dir.is_dir():
+        return 0, 0.0
+    try:
+        for entry in seg_dir.iterdir():
+            if not entry.is_file():
+                continue
+            if entry.name == "session.mpd" or entry.name.endswith(".m4s"):
+                try:
+                    st = entry.stat()
+                    total_bytes += st.st_size
+                    if st.st_mtime > latest_mtime:
+                        latest_mtime = st.st_mtime
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total_bytes, latest_mtime
+
+
+def _find_clip_mpds(clip_dir: str | Path) -> list[str]:
+    """Glob-safe discovery of `<clip_dir>/video/*/session.mpd` (handles `[...]`, `*`, `?` in paths)."""
+    video_sub = Path(clip_dir) / "video"
+    if not video_sub.is_dir():
+        return []
+    mpds: list[str] = []
+    try:
+        for child in sorted(video_sub.iterdir(), key=lambda p: p.name):
+            if not child.is_dir():
+                continue
+            cand = child / "session.mpd"
+            if cand.is_file():
+                mpds.append(str(cand))
+    except OSError:
+        return []
+    return mpds
+
+
+def inspect_recording_session(
+    session_dir: str | Path,
+    *,
+    session_type: str,
+    root_dir: str,
+) -> dict:
+    """Strictly read-only inspection of a Steam recording session (`bg_*` or `clip_*`)."""
+    sdir = Path(session_dir)
+    session_id = sdir.name
+    appid = _extract_appid_from_name(session_id)
+    game_name = get_game_name(appid) if appid.isdigit() else f"App_{appid}"
+
+    seg_dir: Path | None = None
+    mpd_path: Path | None = None
+    access_error: str | None = None
+    if session_type == "clip":
+        video_sub = sdir / "video"
+        if video_sub.is_dir():
+            try:
+                sub_dirs = sorted((p for p in video_sub.iterdir() if p.is_dir()), key=lambda p: p.name)
+            except OSError as exc:
+                sub_dirs = []
+                access_error = f"unreadable_directory:{exc}"
+            for sd in sub_dirs:
+                cand = sd / "session.mpd"
+                if cand.is_file():
+                    mpd_path = cand
+                    seg_dir = sd
+                    break
+            if seg_dir is None and sub_dirs:
+                seg_dir = sub_dirs[0]
+    else:
+        seg_dir = sdir
+        cand = sdir / "session.mpd"
+        try:
+            if cand.is_file():
+                mpd_path = cand
+        except OSError as exc:
+            access_error = f"unreadable_directory:{exc}"
+
+    if seg_dir is None or mpd_path is None:
+        raw_bytes, mtime = _dir_media_stats(seg_dir) if seg_dir else (0, 0.0)
+        issues_missing = [access_error] if access_error else ["missing_session_mpd"]
+        return {
+            "session_id": session_id,
+            "session_type": session_type,
+            "appid": appid,
+            "game_name": game_name,
+            "root": root_dir,
+            "session_dir": str(sdir),
+            "mpd_path": None,
+            "mpd_present": False,
+            "mpd_valid_xml": False,
+            "mpd_type": "unknown",
+            "video_height": 0,
+            "segment_duration_sec": 0.0,
+            "mpd_duration_sec": None,
+            "total_duration_sec": 0.0,
+            "total_bytes": raw_bytes,
+            "mtime": mtime,
+            "segments": {
+                "video_valid": 0,
+                "video_corrupt": 0,
+                "video_missing": 0,
+                "audio_valid": 0,
+                "audio_corrupt": 0,
+                "audio_missing": 0,
+                "init_video_valid": False,
+                "init_audio_valid": False,
+                "expected_segments": None,
+            },
+            "health": "corrupt",
+            "issues": issues_missing,
+        }
+
+    timeline = reconstruct_segment_timeline(seg_dir)
+    mpd_info = timeline["mpd_info"]
+    total_bytes, mtime = _dir_media_stats(seg_dir)
+    mpd_dur = _mpd_timeline_duration_sec(mpd_info)
+    valid_v = len(timeline["video_chunks"])
+    total_dur = timeline["estimated_duration_sec"] if valid_v > 0 else (mpd_dur or 0.0)
+
+    issues: list[str] = []
+    if not mpd_info.get("valid_xml"):
+        issues.append(mpd_info.get("error") or "invalid_mpd_xml")
+    if not timeline["init_video_valid"]:
+        issues.append(f"init_video:{timeline['init_video_error']}")
+    if valid_v == 0:
+        issues.append("no_valid_video_segments")
+    if timeline["corrupt_video_chunks"]:
+        issues.append(f"corrupt_video_chunks:{len(timeline['corrupt_video_chunks'])}")
+    if timeline["missing_video_indices"]:
+        issues.append(f"missing_video_indices:{timeline['missing_video_indices']}")
+    if not timeline["init_audio_valid"] and (timeline["corrupt_audio_chunks"] or os.path.exists(timeline["init_audio"])):
+        issues.append(f"init_audio:{timeline['init_audio_error']}")
+    if timeline["corrupt_audio_chunks"]:
+        issues.append(f"corrupt_audio_chunks:{len(timeline['corrupt_audio_chunks'])}")
+    if timeline["missing_audio_indices"]:
+        issues.append(f"missing_audio_indices:{timeline['missing_audio_indices']}")
+
+    if not timeline["direct_usable"]:
+        health = "corrupt"
+    elif issues:
+        health = "degraded"
+    else:
+        health = "healthy"
+
+    return {
+        "session_id": session_id,
+        "session_type": session_type,
+        "appid": appid,
+        "game_name": game_name,
+        "root": root_dir,
+        "session_dir": str(sdir),
+        "mpd_path": str(mpd_path),
+        "mpd_present": True,
+        "mpd_valid_xml": bool(mpd_info.get("valid_xml")),
+        "mpd_type": mpd_info.get("mpd_type", "unknown"),
+        "video_height": int(mpd_info.get("video_height") or 0),
+        "segment_duration_sec": round(float(timeline["segment_duration_sec"]), 3),
+        "mpd_duration_sec": mpd_dur,
+        "total_duration_sec": round(float(total_dur), 3),
+        "total_bytes": total_bytes,
+        "mtime": mtime,
+        "segments": {
+            "video_valid": valid_v,
+            "video_corrupt": len(timeline["corrupt_video_chunks"]),
+            "video_missing": len(timeline["missing_video_indices"]),
+            "audio_valid": len(timeline["audio_chunks"]),
+            "audio_corrupt": len(timeline["corrupt_audio_chunks"]),
+            "audio_missing": len(timeline["missing_audio_indices"]),
+            "init_video_valid": bool(timeline["init_video_valid"]),
+            "init_audio_valid": bool(timeline["init_audio_valid"]),
+            "expected_segments": timeline["expected_segments"],
+        },
+        "health": health,
+        "issues": issues,
+    }
+
+
+def list_recording_sessions(
+    record_root: str | None = None,
+    clips_dir: str | None = None,
+    appid_filter: str | None = None,
+) -> dict:
+    """
+    Enumerate all discoverable Steam `BackgroundRecordPath` recording sessions
+    (`video/bg_*` background buffers and `clips/clip_*` saved clips) strictly read-only.
+    """
+    roots = discover_recording_roots(record_root=record_root, clips_dir=clips_dir)
+    roots_found = [r for r in roots if os.path.isdir(r)]
+    sessions: list[dict] = []
+    seen_dirs: set[str] = set()
+    scan_errors: list[str] = []
+
+    def _safe_iterdir(dir_path: Path) -> list[Path]:
+        try:
+            return sorted(dir_path.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            scan_errors.append(f"unreadable_directory:{dir_path}:{exc}")
+            return []
+
+    def _scan_dir(sdir: Path, stype: str, root_str: str) -> None:
+        try:
+            key = os.path.realpath(str(sdir))
+        except OSError:
+            key = str(sdir)
+        if key in seen_dirs:
+            return
+        seen_dirs.add(key)
+        appid = _extract_appid_from_name(sdir.name)
+        if appid_filter and appid != str(appid_filter):
+            return
+        sessions.append(inspect_recording_session(sdir, session_type=stype, root_dir=root_str))
+
+    for root in roots_found:
+        root_p = Path(root)
+        # 1. Background ring-buffer sessions under <root>/video/
+        video_dir = root_p / "video"
+        if video_dir.is_dir():
+            for child in _safe_iterdir(video_dir):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.name.startswith("bg_") or (child / "session.mpd").is_file():
+                    _scan_dir(child, "background", root)
+        # 2. Saved clip sessions under <root>/clips/
+        clips_sub = root_p / "clips"
+        if clips_sub.is_dir():
+            for child in _safe_iterdir(clips_sub):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.name.startswith("clip_"):
+                    _scan_dir(child, "clip", root)
+        # 3. Direct session subdirectories when user points --record-root straight at a video/ or clips/ folder
+        for child in _safe_iterdir(root_p):
+            if not child.is_dir() or child.name.startswith(".") or child.name in ("video", "clips"):
+                continue
+            if child.name.startswith("bg_") or (child / "session.mpd").is_file():
+                _scan_dir(child, "background", root)
+            elif child.name.startswith("clip_"):
+                _scan_dir(child, "clip", root)
+
+    # 4. If an explicit clips_dir has a custom basename (not "clips"), scan it directly with its own root
+    if clips_dir:
+        explicit_clips_p = Path(os.path.expanduser(clips_dir))
+        if explicit_clips_p.is_dir():
+            norm_clips = os.path.normpath(str(explicit_clips_p))
+            clips_root = os.path.dirname(norm_clips) if os.path.basename(norm_clips) == "clips" else norm_clips
+            for child in _safe_iterdir(explicit_clips_p):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.name.startswith("clip_"):
+                    _scan_dir(child, "clip", clips_root)
+
+    sessions.sort(key=lambda s: (s["session_type"], s["appid"], s["session_id"]))
+    counts = {
+        "total": len(sessions),
+        "background": sum(1 for s in sessions if s["session_type"] == "background"),
+        "clips": sum(1 for s in sessions if s["session_type"] == "clip"),
+        "healthy": sum(1 for s in sessions if s["health"] == "healthy"),
+        "degraded": sum(1 for s in sessions if s["health"] == "degraded"),
+        "corrupt": sum(1 for s in sessions if s["health"] == "corrupt"),
+    }
+    explicit_missing = bool(
+        (record_root and not os.path.isdir(os.path.expanduser(record_root)))
+        or (clips_dir and not os.path.isdir(os.path.expanduser(clips_dir)))
+    )
+    if explicit_missing:
+        missing_arg = record_root if (record_root and not os.path.isdir(os.path.expanduser(record_root))) else clips_dir
+        scan_errors.insert(0, f"Recording directory not found: {missing_arg}")
+    result = {
+        "ok": (not explicit_missing) and (len(scan_errors) == 0),
+        "tool": "steam-extract-clips",
+        "version": VERSION,
+        "timestamp": time.time(),
+        "roots_scanned": roots,
+        "roots_found": roots_found,
+        "counts": counts,
+        "total_duration_sec": round(sum(s["total_duration_sec"] for s in sessions), 3),
+        "total_bytes": sum(s["total_bytes"] for s in sessions),
+        "errors": scan_errors,
+        "sessions": sessions,
+    }
+    if scan_errors:
+        result["error"] = scan_errors[0]
+    return result
+
+
+def _print_sessions_text(report: dict) -> None:
+    if not report.get("ok", True):
+        print(f"[-] {report.get('error', 'Failed to list recording sessions')}", file=sys.stderr)
+        return
+    c = report["counts"]
+    print(
+        f"steam-extract-clips v{report['version']} Recording Sessions: "
+        f"{c['total']} total ({c['background']} bg, {c['clips']} clip) | "
+        f"healthy={c['healthy']} degraded={c['degraded']} corrupt={c['corrupt']} | "
+        f"duration={report['total_duration_sec']:.1f}s"
+    )
+    if not report["sessions"]:
+        print(f"  (No sessions found under: {', '.join(report['roots_scanned']) or 'none'})")
+        return
+    print(f"{'TYPE':10s} {'APPID':8s} {'HEALTH':9s} {'V_OK/BAD':9s} {'A_OK/BAD':9s} {'DUR(s)':>7s} {'SESSION'}")
+    print("-" * 82)
+    for s in report["sessions"]:
+        seg = s["segments"]
+        v_str = f"{seg['video_valid']}/{seg['video_corrupt']}"
+        a_str = f"{seg['audio_valid']}/{seg['audio_corrupt']}"
+        print(
+            f"{s['session_type']:10s} {s['appid'][:8]:8s} {s['health'].upper():9s} "
+            f"{v_str:9s} {a_str:9s} {s['total_duration_sec']:7.1f} {s['session_id']}"
+        )
+
+
+def parse_isobmff_file_boxes(path: str | Path) -> tuple[list[tuple[str, int, int, int]], str | None]:
+    """
+    Stream-walk top-level ISOBMFF boxes in an MP4/M4S file with O(1) RAM.
+    Returns `(boxes, error)` where each box is `(fourcc, offset, size, header_size)`.
+    """
+    p = Path(path)
+    try:
+        total = p.stat().st_size
+    except OSError as exc:
+        return [], f"stat_error:{exc}"
+    if total == 0:
+        return [], "empty_file"
+    if total < 8:
+        return [], "truncated_box_header"
+
+    boxes: list[tuple[str, int, int, int]] = []
+    offset = 0
+    try:
+        with open(p, "rb") as fh:
+            while offset < total:
+                if len(boxes) >= MAX_ISOBMFF_BOXES:
+                    return boxes, "too_many_boxes"
+                if total - offset < 8:
+                    return boxes, "truncated_box_header"
+                fh.seek(offset)
+                hdr = fh.read(8)
+                if len(hdr) < 8:
+                    return boxes, "truncated_box_header"
+                size, raw_type = struct.unpack(">I4s", hdr)
+                if any(b < 0x20 or b > 0x7E for b in raw_type):
+                    return boxes, "invalid_box_type"
+                box_type = raw_type.decode("ascii")
+                hdr_size = 8
+                if size == 0:
+                    box_size = total - offset
+                elif size == 1:
+                    if total - offset < 16:
+                        return boxes, f"truncated_extended_size:{box_type}"
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        return boxes, f"truncated_extended_size:{box_type}"
+                    box_size = struct.unpack(">Q", ext)[0]
+                    hdr_size = 16
+                    if box_size < 16:
+                        return boxes, f"invalid_extended_box_size:{box_type}"
+                elif size < 8:
+                    return boxes, f"invalid_box_size:{box_type}"
+                else:
+                    box_size = size
+
+                if offset + box_size > total:
+                    return boxes, f"truncated_box:{box_type}"
+
+                boxes.append((box_type, offset, box_size, hdr_size))
+                offset += box_size
+    except OSError as exc:
+        return boxes, f"read_error:{exc}"
+    return boxes, None
+
+
+def _iter_buf_boxes(buf: bytes, start: int, end: int):
+    pos = start
+    limit = min(end, len(buf))
+    count = 0
+    while pos + 8 <= limit and count < 4096:
+        count += 1
+        size, raw_type = struct.unpack_from(">I4s", buf, pos)
+        if any(b < 0x20 or b > 0x7E for b in raw_type):
+            break
+        btype = raw_type.decode("ascii")
+        hdr_size = 8
+        if size == 0:
+            box_size = limit - pos
+        elif size == 1:
+            if pos + 16 > limit:
+                break
+            box_size = struct.unpack_from(">Q", buf, pos + 8)[0]
+            hdr_size = 16
+            if box_size < 16:
+                break
+        elif size < 8:
+            break
+        else:
+            box_size = size
+        if pos + box_size > limit:
+            break
+        yield btype, pos + hdr_size, pos + box_size
+        pos += box_size
+
+
+def _parse_moov_tracks_fallback(path: Path, moov_box: tuple[str, int, int, int]) -> dict:
+    """Pure-Python ISO 14496-12 `moov`/`trak`/`mdia`/`mdhd`/`hdlr` track inspector."""
+    _, offset, size, hdr_size = moov_box
+    payload_len = size - hdr_size
+    info: dict = {
+        "video_streams": 0,
+        "audio_streams": 0,
+        "video_duration_sec": None,
+        "audio_duration_sec": None,
+    }
+    if payload_len <= 0 or payload_len > MAX_MOOV_PARSE_BYTES:
+        return info
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset + hdr_size)
+            moov_data = fh.read(payload_len)
+    except OSError:
+        return info
+
+    for btype, t_start, t_end in _iter_buf_boxes(moov_data, 0, len(moov_data)):
+        if btype != "trak":
+            continue
+        for mtype, m_start, m_end in _iter_buf_boxes(moov_data, t_start, t_end):
+            if mtype != "mdia":
+                continue
+            handler = ""
+            dur_sec: float | None = None
+            for ctype, c_start, c_end in _iter_buf_boxes(moov_data, m_start, m_end):
+                clen = c_end - c_start
+                if ctype == "hdlr" and clen >= 12:
+                    raw_h = moov_data[c_start + 8 : c_start + 12]
+                    if all(0x20 <= b <= 0x7E for b in raw_h):
+                        handler = raw_h.decode("ascii")
+                elif ctype == "mdhd" and clen >= 20:
+                    ver = moov_data[c_start]
+                    if ver == 0 and clen >= 20:
+                        ts, dur = struct.unpack_from(">II", moov_data, c_start + 12)
+                        # ISO 14496-12 §8.4.2: all-ones duration means undetermined
+                        if ts > 0 and dur != 0xFFFFFFFF:
+                            dur_sec = dur / ts
+                    elif ver == 1 and clen >= 32:
+                        ts, dur = struct.unpack_from(">IQ", moov_data, c_start + 20)
+                        if ts > 0 and dur != 0xFFFFFFFFFFFFFFFF:
+                            dur_sec = dur / ts
+            if handler == "vide":
+                info["video_streams"] += 1
+                if dur_sec is not None and (info["video_duration_sec"] is None or dur_sec > info["video_duration_sec"]):
+                    info["video_duration_sec"] = round(dur_sec, 4)
+            elif handler == "soun":
+                info["audio_streams"] += 1
+                if dur_sec is not None and (info["audio_duration_sec"] is None or dur_sec > info["audio_duration_sec"]):
+                    info["audio_duration_sec"] = round(dur_sec, 4)
+    return info
+
+
+def _parse_finite_float(raw) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def verify_mp4_clip(
+    clip_path: str | Path,
+    *,
+    max_drift_sec: float = DEFAULT_MAX_AV_DRIFT_SEC,
+    allow_video_only: bool = False,
+    use_ffprobe: bool = True,
+) -> dict:
+    """
+    Audit an extracted `.mp4` clip for:
+      - Valid ISOBMFF top-level structure containing `moov` and non-empty `mdat`
+      - Non-zero video and audio stream presence (`ffprobe` with pure-Python `moov` fallback)
+      - A/V duration drift warnings exceeding `max_drift_sec`
+    """
+    if isinstance(max_drift_sec, bool) or not isinstance(max_drift_sec, (int, float)) or not math.isfinite(max_drift_sec) or max_drift_sec < 0.0:
+        raise ValueError(f"max_drift_sec must be finite and >= 0, got {max_drift_sec!r}")
+    p = Path(clip_path)
+    errors: list[str] = []
+    warnings: list[str] = []
+    size_bytes = 0
+    if not p.is_file():
+        err_code = "broken_symlink" if p.is_symlink() else "file_not_found"
+        return {
+            "path": str(p),
+            "filename": p.name,
+            "ok": False,
+            "size_bytes": 0,
+            "isobmff": {"valid": False, "has_ftyp": False, "has_moov": False, "has_mdat": False, "mdat_payload_bytes": 0, "faststart": False},
+            "streams": {"video": 0, "audio": 0, "video_duration_sec": None, "audio_duration_sec": None, "format_duration_sec": None, "av_drift_sec": None},
+            "probe_backend": "none",
+            "errors": [err_code],
+            "warnings": [],
+        }
+
+    try:
+        size_bytes = p.stat().st_size
+    except OSError as exc:
+        errors.append(f"stat_error:{exc}")
+
+    boxes, box_err = parse_isobmff_file_boxes(p)
+    if box_err is not None:
+        errors.append(f"isobmff:{box_err}")
+
+    box_types = [b[0] for b in boxes]
+    has_ftyp = "ftyp" in box_types
+    has_moov = "moov" in box_types
+    has_mdat = "mdat" in box_types
+    mdat_payload_bytes = sum(max(0, b[2] - b[3]) for b in boxes if b[0] == "mdat")
+    moov_box = next((b for b in boxes if b[0] == "moov"), None)
+    mdat_first = next((b for b in boxes if b[0] == "mdat"), None)
+    faststart = bool(moov_box and mdat_first and moov_box[1] < mdat_first[1])
+
+    if not has_ftyp and box_err is None:
+        warnings.append("missing_ftyp_box")
+    if not has_moov:
+        errors.append("missing_moov_box")
+    if not has_mdat:
+        errors.append("missing_mdat_box")
+    elif mdat_payload_bytes <= 0:
+        errors.append("empty_mdat_payload")
+
+    fallback_tracks = _parse_moov_tracks_fallback(p, moov_box) if (moov_box and box_err is None) else {
+        "video_streams": 0, "audio_streams": 0, "video_duration_sec": None, "audio_duration_sec": None,
+    }
+
+    video_streams = fallback_tracks["video_streams"]
+    audio_streams = fallback_tracks["audio_streams"]
+    video_dur = fallback_tracks["video_duration_sec"]
+    audio_dur = fallback_tracks["audio_duration_sec"]
+    format_dur: float | None = None
+    probe_backend = "isobmff_fallback"
+
+    ffprobe_bin = shutil.which("ffprobe") if use_ffprobe else None
+    if ffprobe_bin and has_moov and has_mdat and box_err is None:
+        probe_backend = "ffprobe"
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin, "-v", "error",
+                    "-show_entries", "format=duration:stream=index,codec_type,codec_name,width,height,duration",
+                    "-of", "json", str(p),
+                ],
+                capture_output=True, text=True, timeout=15,
+            )
+            if proc.returncode != 0:
+                detail = proc.stderr.strip().splitlines()[0] if proc.stderr.strip() else f"rc={proc.returncode}"
+                errors.append(f"ffprobe_failed:{detail}")
+            else:
+                pdata = json.loads(proc.stdout or "{}")
+                fmt = pdata.get("format") or {}
+                format_dur = _parse_finite_float(fmt.get("duration"))
+                v_cnt = 0
+                a_cnt = 0
+                v_dur_probe: float | None = None
+                a_dur_probe: float | None = None
+                for st in pdata.get("streams") or []:
+                    ctype = st.get("codec_type")
+                    sdur = _parse_finite_float(st.get("duration"))
+                    if ctype == "video":
+                        v_cnt += 1
+                        if sdur is not None and (v_dur_probe is None or sdur > v_dur_probe):
+                            v_dur_probe = sdur
+                    elif ctype == "audio":
+                        a_cnt += 1
+                        if sdur is not None and (a_dur_probe is None or sdur > a_dur_probe):
+                            a_dur_probe = sdur
+                video_streams = v_cnt
+                audio_streams = a_cnt
+                if v_cnt == 0:
+                    video_dur = None
+                elif v_dur_probe is not None:
+                    video_dur = round(v_dur_probe, 4)
+                elif format_dur is not None and (video_dur is None or (video_dur <= 0.0 and format_dur > 0.0)):
+                    video_dur = round(format_dur, 4)
+                if a_cnt == 0:
+                    audio_dur = None
+                elif a_dur_probe is not None:
+                    audio_dur = round(a_dur_probe, 4)
+                elif format_dur is not None and (audio_dur is None or (audio_dur <= 0.0 and format_dur > 0.0)):
+                    audio_dur = round(format_dur, 4)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            errors.append(f"ffprobe_error:{exc}")
+
+    # Stream presence & non-zero duration checks (only add when structural probe wasn't already completely broken)
+    if box_err is None and has_moov and has_mdat:
+        if video_streams <= 0:
+            errors.append("missing_video_stream")
+        elif video_dur is not None and video_dur <= 0.0:
+            errors.append("zero_video_duration")
+
+        if audio_streams <= 0:
+            if allow_video_only:
+                warnings.append("missing_audio_stream")
+            else:
+                errors.append("missing_audio_stream")
+        elif audio_dur is not None and audio_dur <= 0.0:
+            errors.append("zero_audio_duration")
+
+    av_drift_sec: float | None = None
+    if (
+        video_streams > 0
+        and audio_streams > 0
+        and video_dur is not None
+        and audio_dur is not None
+        and video_dur > 0.0
+        and audio_dur > 0.0
+    ):
+        av_drift_sec = round(abs(video_dur - audio_dur), 4)
+        if av_drift_sec > max_drift_sec:
+            warnings.append(
+                f"av_duration_drift:{av_drift_sec:.3f}s>{max_drift_sec:.3f}s "
+                f"(video={video_dur:.3f}s, audio={audio_dur:.3f}s)"
+            )
+
+    return {
+        "path": str(p),
+        "filename": p.name,
+        "ok": len(errors) == 0,
+        "size_bytes": size_bytes,
+        "isobmff": {
+            "valid": box_err is None and has_moov and has_mdat and mdat_payload_bytes > 0,
+            "has_ftyp": has_ftyp,
+            "has_moov": has_moov,
+            "has_mdat": has_mdat,
+            "mdat_payload_bytes": mdat_payload_bytes,
+            "faststart": faststart,
+        },
+        "streams": {
+            "video": video_streams,
+            "audio": audio_streams,
+            "video_duration_sec": video_dur,
+            "audio_duration_sec": audio_dur,
+            "format_duration_sec": round(format_dur, 4) if format_dur is not None else None,
+            "av_drift_sec": av_drift_sec,
+        },
+        "probe_backend": probe_backend,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def verify_clips_target(
+    target_path: str | Path,
+    *,
+    max_drift_sec: float = DEFAULT_MAX_AV_DRIFT_SEC,
+    allow_video_only: bool = False,
+    use_ffprobe: bool = True,
+) -> dict:
+    """Audit all extracted `.mp4` clips inside a directory (or a single `.mp4` file)."""
+    if isinstance(max_drift_sec, bool) or not isinstance(max_drift_sec, (int, float)) or not math.isfinite(max_drift_sec) or max_drift_sec < 0.0:
+        raise ValueError(f"max_drift_sec must be finite and >= 0, got {max_drift_sec!r}")
+    raw_target = str(target_path)
+    if not raw_target.strip():
+        return {
+            "ok": False,
+            "tool": "steam-extract-clips",
+            "version": VERSION,
+            "target": raw_target,
+            "max_drift_sec": max_drift_sec,
+            "error": "Target path is empty",
+            "counts": {"total": 0, "valid": 0, "invalid": 0, "with_warnings": 0, "drift_warnings": 0},
+            "orphaned_tmp_files": [],
+            "clips": [],
+        }
+    target = Path(os.path.expanduser(raw_target))
+    if not target.exists() and not target.is_symlink():
+        return {
+            "ok": False,
+            "tool": "steam-extract-clips",
+            "version": VERSION,
+            "target": str(target),
+            "max_drift_sec": max_drift_sec,
+            "error": f"Target path not found: {target}",
+            "counts": {"total": 0, "valid": 0, "invalid": 0, "with_warnings": 0, "drift_warnings": 0},
+            "orphaned_tmp_files": [],
+            "clips": [],
+        }
+
+    orphaned_tmp: list[str] = []
+    if target.is_file() or (target.is_symlink() and not target.is_dir()):
+        clip_files = [target]
+    elif target.is_dir():
+        try:
+            entries = sorted(target.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "tool": "steam-extract-clips",
+                "version": VERSION,
+                "target": str(target),
+                "max_drift_sec": max_drift_sec,
+                "error": f"Cannot read target directory ({target}): {exc}",
+                "counts": {"total": 0, "valid": 0, "invalid": 0, "with_warnings": 0, "drift_warnings": 0},
+                "orphaned_tmp_files": [],
+                "clips": [],
+            }
+        clip_files = [
+            p for p in entries
+            if p.suffix.lower() == ".mp4"
+            and not p.name.startswith(".")
+            and (p.is_file() or (p.is_symlink() and not p.is_dir()))
+        ]
+        orphaned_tmp = [
+            p.name for p in entries
+            if p.is_file() and p.name.startswith(".tmp_") and p.name.endswith(".mp4")
+        ]
+    else:
+        return {
+            "ok": False,
+            "tool": "steam-extract-clips",
+            "version": VERSION,
+            "target": str(target),
+            "max_drift_sec": max_drift_sec,
+            "error": f"Target path is neither a file nor directory: {target}",
+            "counts": {"total": 0, "valid": 0, "invalid": 0, "with_warnings": 0, "drift_warnings": 0},
+            "orphaned_tmp_files": [],
+            "clips": [],
+        }
+
+    results = [
+        verify_mp4_clip(
+            cf,
+            max_drift_sec=max_drift_sec,
+            allow_video_only=allow_video_only,
+            use_ffprobe=use_ffprobe,
+        )
+        for cf in clip_files
+    ]
+    counts = {
+        "total": len(results),
+        "valid": sum(1 for r in results if r["ok"]),
+        "invalid": sum(1 for r in results if not r["ok"]),
+        "with_warnings": sum(1 for r in results if r["warnings"]),
+        "drift_warnings": sum(
+            1 for r in results if any(w.startswith("av_duration_drift:") for w in r["warnings"])
+        ),
+    }
+    return {
+        "ok": counts["invalid"] == 0,
+        "tool": "steam-extract-clips",
+        "version": VERSION,
+        "target": str(target),
+        "max_drift_sec": max_drift_sec,
+        "counts": counts,
+        "orphaned_tmp_files": orphaned_tmp,
+        "clips": results,
+    }
+
+
+def _print_verify_clips_text(report: dict) -> None:
+    if report.get("error"):
+        print(f"[-] {report['error']}", file=sys.stderr)
+        return
+    c = report["counts"]
+    badge = "PASS" if report["ok"] else "FAIL"
+    print(
+        f"steam-extract-clips v{report['version']} Verify Clips: {badge} | "
+        f"total={c['total']} valid={c['valid']} invalid={c['invalid']} "
+        f"warnings={c['with_warnings']} drift_warnings={c['drift_warnings']} "
+        f"(max_drift={report['max_drift_sec']:.2f}s)"
+    )
+    if report["orphaned_tmp_files"]:
+        print(f"  [WARN] Orphaned temp exports: {', '.join(report['orphaned_tmp_files'])}")
+    for r in report["clips"]:
+        st = r["streams"]
+        tag = "OK  " if r["ok"] and not r["warnings"] else ("WARN" if r["ok"] else "FAIL")
+        drift_s = f"{st['av_drift_sec']:.3f}s" if st["av_drift_sec"] is not None else "-"
+        print(
+            f"  [{tag}] {r['filename']} ({r['size_bytes']:,}B | "
+            f"v={st['video']} a={st['audio']} drift={drift_s})"
+        )
+        for e in r["errors"]:
+            print(f"         ERROR: {e}")
+        for w in r["warnings"]:
+            print(f"         WARN : {w}")
+
+
 def run_extraction(
     clips_dir: str,
     output_dir: str,
@@ -1303,6 +2170,16 @@ def _non_negative_int(raw: str) -> int:
     return val
 
 
+def _finite_non_negative_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected number, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"Value must be finite and >= 0, got {raw!r}")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Extract Steam Game Recording DASH clips to MP4.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
@@ -1310,9 +2187,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--live", "-l", action="store_true", help="Extract clips even while game is running")
     parser.add_argument("--force", "-f", action="store_true", help="Force extraction now even if game is running")
     parser.add_argument("--interval", "-i", type=_positive_int, default=5, help="Watch check interval in seconds (default: 5)")
-    parser.add_argument("--appid", default=None, help="Only extract clips for a specific Steam AppID (e.g. 282440)")
+    parser.add_argument("--appid", default=None, help="Only extract/list clips for a specific Steam AppID (e.g. 282440)")
     parser.add_argument("--height", type=_non_negative_int, default=1440, help="Target max height before NVENC downscale (0 = copy native)")
     parser.add_argument("--clips-dir", default=None, help="Steam clips directory (auto-discovered dynamically if omitted)")
+    parser.add_argument("--record-root", default=None, help="Explicit Steam BackgroundRecordPath root directory for --list-sessions")
     parser.add_argument("--output-dir", default=discover_default_output_dir(), help="Exported MP4 directory")
     parser.add_argument("--sync-delete", action="store_true", help="Delete raw Steam clip folder if exported MP4 was deleted")
     parser.add_argument("--reextract", action="store_true", help="Ignore history and re-extract")
@@ -1320,7 +2198,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-notify", action="store_true", help="Suppress desktop notifications")
     parser.add_argument("--status", action="store_true", help="Inspect extraction queue, history, and segment health then exit")
     parser.add_argument("--doctor", action="store_true", help="Run full pre-flight diagnostics (FFmpeg, paths, clip integrity) and exit")
-    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output for --status or --doctor")
+    parser.add_argument("--list-sessions", action="store_true", help="Read-only enumeration of discoverable Steam recording sessions and MPD/segment health")
+    parser.add_argument(
+        "--verify-clips",
+        nargs="?",
+        const=_VERIFY_DEFAULT_TARGET,
+        default=None,
+        metavar="DIR",
+        help="Audit extracted .mp4 clips (default: --output-dir) for ISOBMFF moov/mdat, video/audio streams, and A/V duration drift",
+    )
+    parser.add_argument(
+        "--max-drift",
+        type=_finite_non_negative_float,
+        default=None,
+        help=f"A/V duration drift warning threshold in seconds for --verify-clips (default: {DEFAULT_MAX_AV_DRIFT_SEC})",
+    )
+    parser.add_argument(
+        "--allow-video-only",
+        action="store_true",
+        help="Downgrade missing audio stream from error to warning in --verify-clips",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output for --status, --doctor, --list-sessions, or --verify-clips")
     return parser
 
 
@@ -1328,8 +2226,59 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    verify_active = args.verify_clips is not None
+    active_modes = [
+        name
+        for name, enabled in (
+            ("--doctor", args.doctor),
+            ("--status", args.status),
+            ("--list-sessions", args.list_sessions),
+            ("--verify-clips", verify_active),
+            ("--watch", args.watch),
+        )
+        if enabled
+    ]
+    if len(active_modes) > 1:
+        parser.error(f"Mutually exclusive mode flags cannot be combined: {', '.join(active_modes)}")
+
+    # Reject orphan mode-specific flags so they never silently fall through to extraction
+    if args.as_json and not (args.doctor or args.status or args.list_sessions or verify_active):
+        parser.error("--json requires one of --status, --doctor, --list-sessions, or --verify-clips")
+    if args.record_root is not None and not args.list_sessions:
+        parser.error("--record-root requires --list-sessions")
+    if args.max_drift is not None and not verify_active:
+        parser.error("--max-drift requires --verify-clips")
+    if args.allow_video_only and not verify_active:
+        parser.error("--allow-video-only requires --verify-clips")
+
     pinned_clips_dir = args.clips_dir
     active_clips_dir = pinned_clips_dir or discover_default_clips_dir()
+
+    if args.list_sessions:
+        report = list_recording_sessions(
+            record_root=args.record_root,
+            clips_dir=pinned_clips_dir,
+            appid_filter=args.appid,
+        )
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            _print_sessions_text(report)
+        return 0 if report.get("ok", True) else 1
+
+    if verify_active:
+        verify_target = args.output_dir if args.verify_clips is _VERIFY_DEFAULT_TARGET else args.verify_clips
+        max_drift = DEFAULT_MAX_AV_DRIFT_SEC if args.max_drift is None else args.max_drift
+        report = verify_clips_target(
+            verify_target,
+            max_drift_sec=max_drift,
+            allow_video_only=args.allow_video_only,
+        )
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            _print_verify_clips_text(report)
+        return 0 if report["ok"] else 1
 
     if args.doctor:
         report = run_doctor(
