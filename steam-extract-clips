@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Steam Game Recording DASH Extractor
+Steam Game Recording DASH Extractor (GPL-3.0-or-later)
 Extracts Steam Game Recording clip_* folders (`session.mpd`) into clean MP4 files:
-  - Patches Steam's `start="PT..."` MPD offset quirk so FFmpeg reads all segments cleanly
+  - Parses DASH MPDs & patches Steam's `start="PT..."` offset quirk
+  - Validates ISOBMFF `.m4s` init/media boxes to recover cleanly from missing or truncated segments
   - Extracts ONLY while games are closed (unless --live / --force) to protect frame times
-  - Tracks extraction history so manually deleted exports stay deleted
+  - Tracks extraction history atomically so manually deleted exports stay deleted
   - Optional NVENC 1440p downscaling or lossless stream-copy
   - Optional silent WAV override for Steam UI recording chimes (--mute-ui-chimes)
+  - Built-in `--status [--json]` and `--doctor [--json]` diagnostics
 """
 
 import argparse
@@ -17,22 +19,449 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import wave
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
+VERSION = "1.11.0"
+MAX_TIMELINE_ENTRIES = 20000
 STEAMAPPS = os.environ.get("STEAMAPPS_DIR", os.path.expanduser("~/.local/share/Steam/steamapps"))
 STEAM_SOUNDS_DIR = os.path.expanduser("~/.local/share/Steam/steamui/sounds")
-LOCK_FILE = "/tmp/steam_extract_clips.lock"
+LOCK_FILE = os.environ.get("STEAM_EXTRACT_LOCK_FILE", "/tmp/steam_extract_clips.lock")
+
+_ISO_DURATION_RE = re.compile(
+    r"^PT(?:(?P<h>\d+(?:\.\d+)?)H)?(?:(?P<m>\d+(?:\.\d+)?)M)?(?:(?P<s>\d+(?:\.\d+)?)S)?$",
+    re.IGNORECASE,
+)
+_CHUNK_FILE_RE = re.compile(r"^chunk-stream(\d+)-(\d+)\.m4s$")
 
 
-def discover_default_clips_dir() -> str:
-    env_dir = os.environ.get("STEAM_CLIPS_DIR")
-    if env_dir:
-        return env_dir
+def _strip_ns(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def parse_iso8601_duration(value: str | None) -> float | None:
+    """Parse an ISO-8601 PT* duration string (e.g. 'PT1H2M3.5S', 'PT12.0S', 'PT2M') into seconds."""
+    if not value:
+        return None
+    text = value.strip()
+    m = _ISO_DURATION_RE.match(text)
+    if not m or not any(m.group(k) is not None for k in ("h", "m", "s")):
+        return None
+    hours = float(m.group("h") or 0.0)
+    minutes = float(m.group("m") or 0.0)
+    seconds = float(m.group("s") or 0.0)
+    return hours * 3600.0 + minutes * 60.0 + seconds
+
+
+def patch_mpd_start_offset(mpd_text: str) -> str:
+    """Normalize Steam's non-zero Period `start="PT..."` attribute to `start="PT0.0S"`."""
+    return re.sub(r'start="PT[^"]*"', 'start="PT0.0S"', mpd_text)
+
+
+def parse_mpd(mpd_text: str) -> dict:
+    """
+    Parse a Steam DASH `session.mpd` into structured metadata:
+      - mpd_type, media_presentation_duration_sec, period_start_sec
+      - streams (AdaptationSet / SegmentTemplate / SegmentTimeline / Representations)
+      - video_height, segment_duration_sec
+    Falls back gracefully to regex extraction if XML is partially malformed.
+    """
+    result = {
+        "valid_xml": False,
+        "error": None,
+        "mpd_type": "unknown",
+        "media_presentation_duration_sec": None,
+        "period_start_sec": None,
+        "streams": [],
+        "video_height": 0,
+        "segment_duration_sec": 3.0,
+    }
+    if not mpd_text or not mpd_text.strip():
+        result["error"] = "empty_mpd"
+        return result
+
+    try:
+        root = ET.fromstring(mpd_text)
+        result["valid_xml"] = True
+        result["mpd_type"] = root.attrib.get("type", "unknown")
+        result["media_presentation_duration_sec"] = parse_iso8601_duration(
+            root.attrib.get("mediaPresentationDuration")
+        )
+
+        periods = [el for el in root if _strip_ns(el.tag) == "Period"]
+        if periods:
+            result["period_start_sec"] = parse_iso8601_duration(periods[0].attrib.get("start"))
+
+        max_video_height = 0
+        video_seg_dur = None
+        fallback_seg_dur = None
+
+        for period in periods or [root]:
+            for aset in period:
+                if _strip_ns(aset.tag) != "AdaptationSet":
+                    continue
+                content_type = (aset.attrib.get("contentType") or "").lower()
+                mime_type = (aset.attrib.get("mimeType") or "").lower()
+                reps = []
+                seg_tpl = None
+                for child in aset:
+                    ctag = _strip_ns(child.tag)
+                    if ctag == "SegmentTemplate":
+                        seg_tpl = child
+                    elif ctag == "Representation":
+                        rep_mime = (child.attrib.get("mimeType") or mime_type).lower()
+                        w = int(child.attrib["width"]) if (child.attrib.get("width") or "").isdigit() else 0
+                        h = int(child.attrib["height"]) if (child.attrib.get("height") or "").isdigit() else 0
+                        bw = int(child.attrib["bandwidth"]) if (child.attrib.get("bandwidth") or "").isdigit() else 0
+                        reps.append({
+                            "id": child.attrib.get("id", ""),
+                            "mime_type": rep_mime,
+                            "codecs": child.attrib.get("codecs", ""),
+                            "width": w,
+                            "height": h,
+                            "bandwidth": bw,
+                        })
+                        if not content_type:
+                            if "video" in rep_mime or h > 0:
+                                content_type = "video"
+                            elif "audio" in rep_mime:
+                                content_type = "audio"
+                        if content_type == "video" or h > 0:
+                            max_video_height = max(max_video_height, h)
+                        if seg_tpl is None:
+                            for sub in child:
+                                if _strip_ns(sub.tag) == "SegmentTemplate":
+                                    seg_tpl = sub
+                                    break
+
+                if not content_type:
+                    if "video" in mime_type:
+                        content_type = "video"
+                    elif "audio" in mime_type:
+                        content_type = "audio"
+
+                timescale = 0
+                duration = 0
+                start_number = 1
+                initialization = ""
+                media = ""
+                timeline_entries: list[dict] = []
+
+                if seg_tpl is not None:
+                    ts_raw = seg_tpl.attrib.get("timescale", "")
+                    dur_raw = seg_tpl.attrib.get("duration", "")
+                    sn_raw = seg_tpl.attrib.get("startNumber", "")
+                    if ts_raw.isdigit():
+                        timescale = int(ts_raw)
+                    if dur_raw.isdigit():
+                        duration = int(dur_raw)
+                    if sn_raw.isdigit():
+                        start_number = int(sn_raw)
+                    initialization = seg_tpl.attrib.get("initialization", "")
+                    media = seg_tpl.attrib.get("media", "")
+
+                    for sub in seg_tpl:
+                        if _strip_ns(sub.tag) != "SegmentTimeline":
+                            continue
+                        cur_t = 0
+                        for s_el in sub:
+                            if _strip_ns(s_el.tag) != "S":
+                                continue
+                            if len(timeline_entries) >= MAX_TIMELINE_ENTRIES:
+                                result["timeline_truncated"] = True
+                                break
+                            if "t" in s_el.attrib and s_el.attrib["t"].isdigit():
+                                cur_t = int(s_el.attrib["t"])
+                            d_val = int(s_el.attrib["d"]) if (s_el.attrib.get("d") or "").isdigit() else 0
+                            r_raw = s_el.attrib.get("r", "0")
+                            try:
+                                r_val = max(0, int(r_raw))
+                            except ValueError:
+                                r_val = 0
+                            if d_val > 0:
+                                remaining_cap = MAX_TIMELINE_ENTRIES - len(timeline_entries)
+                                count = min(r_val + 1, remaining_cap)
+                                if r_val + 1 > remaining_cap:
+                                    result["timeline_truncated"] = True
+                                for _ in range(count):
+                                    timeline_entries.append({"t": cur_t, "d": d_val})
+                                    cur_t += d_val
+
+                seg_dur_sec = None
+                if timescale > 0 and duration > 0:
+                    seg_dur_sec = duration / timescale
+                elif timescale > 0 and timeline_entries:
+                    seg_dur_sec = timeline_entries[0]["d"] / timescale
+
+                if seg_dur_sec is not None:
+                    if content_type == "video" and video_seg_dur is None:
+                        video_seg_dur = seg_dur_sec
+                    if fallback_seg_dur is None:
+                        fallback_seg_dur = seg_dur_sec
+
+                result["streams"].append({
+                    "id": aset.attrib.get("id", ""),
+                    "content_type": content_type or "unknown",
+                    "mime_type": mime_type,
+                    "timescale": timescale,
+                    "duration": duration,
+                    "start_number": start_number,
+                    "segment_duration_sec": seg_dur_sec,
+                    "initialization": initialization,
+                    "media": media,
+                    "timeline": timeline_entries,
+                    "representations": reps,
+                })
+
+        result["video_height"] = max_video_height
+        if video_seg_dur is not None:
+            result["segment_duration_sec"] = video_seg_dur
+        elif fallback_seg_dur is not None:
+            result["segment_duration_sec"] = fallback_seg_dur
+        return result
+    except ET.ParseError as exc:
+        result["error"] = f"xml_parse_error: {exc}"
+
+    # Regex fallback for partially malformed MPDs
+    m_type = re.search(r'\btype="(static|dynamic)"', mpd_text)
+    if m_type:
+        result["mpd_type"] = m_type.group(1)
+    m_mpd_dur = re.search(r'\bmediaPresentationDuration="([^"]+)"', mpd_text)
+    if m_mpd_dur:
+        result["media_presentation_duration_sec"] = parse_iso8601_duration(m_mpd_dur.group(1))
+    m_start = re.search(r'\bstart="(PT[^"]*)"', mpd_text)
+    if m_start:
+        result["period_start_sec"] = parse_iso8601_duration(m_start.group(1))
+    for tpl_match in re.finditer(r"<SegmentTemplate\b([^>]*)>", mpd_text):
+        attrs = tpl_match.group(1)
+        m_ts = re.search(r'\btimescale="(\d+)"', attrs)
+        m_dur = re.search(r'\bduration="(\d+)"', attrs)
+        if m_ts and m_dur:
+            ts, dur = int(m_ts.group(1)), int(m_dur.group(1))
+            if ts > 0 and dur > 0:
+                result["segment_duration_sec"] = dur / ts
+                break
+    heights = [int(h) for h in re.findall(r'\bheight="(\d+)"', mpd_text) if int(h) > 0]
+    if heights:
+        result["video_height"] = max(heights)
+    return result
+
+
+def parse_isobmff_boxes(data: bytes) -> tuple[list[tuple[str, int, int]], str | None]:
+    """
+    Walk top-level ISOBMFF (`.m4s` / fMP4) boxes and detect truncation or header corruption.
+    Returns `(boxes, error_reason)` where each box entry is `(fourcc, offset, size)`.
+    """
+    total = len(data)
+    if total == 0:
+        return [], "empty_file"
+    if total < 8:
+        return [], "truncated_box_header"
+
+    boxes: list[tuple[str, int, int]] = []
+    offset = 0
+    while offset < total:
+        if total - offset < 8:
+            return boxes, "truncated_box_header"
+        size, raw_type = struct.unpack_from(">I4s", data, offset)
+        if any(b < 0x20 or b > 0x7E for b in raw_type):
+            return boxes, "invalid_box_type"
+        box_type = raw_type.decode("ascii")
+        if size == 0:
+            box_size = total - offset
+        elif size == 1:
+            if total - offset < 16:
+                return boxes, f"truncated_extended_size:{box_type}"
+            box_size = struct.unpack_from(">Q", data, offset + 8)[0]
+            if box_size < 16:
+                return boxes, f"invalid_extended_box_size:{box_type}"
+        elif size < 8:
+            return boxes, f"invalid_box_size:{box_type}"
+        else:
+            box_size = size
+
+        if offset + box_size > total:
+            return boxes, f"truncated_box:{box_type}"
+
+        boxes.append((box_type, offset, box_size))
+        offset += box_size
+
+    return boxes, None
+
+
+def validate_m4s_segment(path: str | Path, is_init: bool = False) -> tuple[bool, str]:
+    """
+    Validate an `.m4s` initialization or media chunk file at the ISOBMFF box level.
+    - Init segments require well-formed boxes containing `moov`.
+    - Media chunks require well-formed boxes containing both `moof` and `mdat`.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return False, "missing_file"
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        return False, f"read_error:{exc}"
+
+    boxes, err = parse_isobmff_boxes(data)
+    if err is not None:
+        return False, err
+
+    box_types = {b[0] for b in boxes}
+    if is_init:
+        if "moov" not in box_types:
+            return False, "missing_moov_box"
+        return True, "ok"
+
+    if "moof" not in box_types:
+        return False, "missing_moof_box"
+    if "mdat" not in box_types:
+        return False, "missing_mdat_box"
+    return True, "ok"
+
+
+def _scan_stream_chunks(video_seg_dir: str | Path) -> tuple[dict[int, str], dict[int, str]]:
+    """Discover and numerically index `chunk-stream0-*.m4s` (video) and `chunk-stream1-*.m4s` (audio)."""
+    vmap: dict[int, str] = {}
+    amap: dict[int, str] = {}
+    seg_dir = Path(video_seg_dir)
+    if not seg_dir.is_dir():
+        return vmap, amap
+    for entry in seg_dir.iterdir():
+        if not entry.is_file():
+            continue
+        m = _CHUNK_FILE_RE.match(entry.name)
+        if not m:
+            continue
+        stream_id = int(m.group(1))
+        chunk_idx = int(m.group(2))
+        if stream_id == 0:
+            vmap[chunk_idx] = str(entry)
+        elif stream_id == 1:
+            amap[chunk_idx] = str(entry)
+    return vmap, amap
+
+
+def reconstruct_segment_timeline(video_seg_dir: str | Path, mpd_text: str | None = None) -> dict:
+    """
+    Inspect a Steam DASH segment directory, validate init & chunk `.m4s` files,
+    sort segments numerically, detect sequence gaps/corrupt chunks, and build an
+    A/V-aligned list of healthy segments suitable for atomic remuxing.
+    """
+    seg_dir = Path(video_seg_dir)
+    if mpd_text is None:
+        mpd_path = seg_dir / "session.mpd"
+        if mpd_path.is_file():
+            try:
+                mpd_text = mpd_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                mpd_text = ""
+        else:
+            mpd_text = ""
+
+    mpd_info = parse_mpd(mpd_text)
+    init_video = str(seg_dir / "init-stream0.m4s")
+    init_audio = str(seg_dir / "init-stream1.m4s")
+    init_v_ok, init_v_err = validate_m4s_segment(init_video, is_init=True)
+    init_a_ok, init_a_err = validate_m4s_segment(init_audio, is_init=True)
+
+    raw_vmap, raw_amap = _scan_stream_chunks(seg_dir)
+    valid_v: dict[int, str] = {}
+    corrupt_v: list[dict] = []
+    for idx in sorted(raw_vmap):
+        ok, reason = validate_m4s_segment(raw_vmap[idx], is_init=False)
+        if ok:
+            valid_v[idx] = raw_vmap[idx]
+        else:
+            corrupt_v.append({"index": idx, "path": raw_vmap[idx], "reason": reason})
+
+    valid_a: dict[int, str] = {}
+    corrupt_a: list[dict] = []
+    for idx in sorted(raw_amap):
+        ok, reason = validate_m4s_segment(raw_amap[idx], is_init=False)
+        if ok:
+            valid_a[idx] = raw_amap[idx]
+        else:
+            corrupt_a.append({"index": idx, "path": raw_amap[idx], "reason": reason})
+
+    all_v_indices = sorted(raw_vmap)
+    missing_v: list[int] = []
+    if len(all_v_indices) >= 2:
+        expected_range = set(range(all_v_indices[0], all_v_indices[-1] + 1))
+        missing_v = sorted(expected_range - set(all_v_indices))
+
+    all_a_indices = sorted(raw_amap)
+    missing_a: list[int] = []
+    if len(all_a_indices) >= 2:
+        expected_a_range = set(range(all_a_indices[0], all_a_indices[-1] + 1))
+        missing_a = sorted(expected_a_range - set(all_a_indices))
+
+    # Align audio chunks to surviving video indices so dropped corrupt video chunks
+    # don't introduce A/V drift during direct fMP4 concatenation.
+    selected_v_indices = sorted(valid_v)
+    selected_video_chunks = [valid_v[i] for i in selected_v_indices]
+
+    audio_usable = False
+    selected_audio_chunks: list[str] = []
+    if init_a_ok and valid_a:
+        aligned_a = [valid_a[i] for i in selected_v_indices if i in valid_a]
+        if aligned_a:
+            selected_audio_chunks = aligned_a
+            audio_usable = True
+        else:
+            # Audio uses distinct numbering; keep all valid audio chunks in numerical order
+            selected_audio_chunks = [valid_a[i] for i in sorted(valid_a)]
+            audio_usable = bool(selected_audio_chunks)
+
+    seg_dur = float(mpd_info.get("segment_duration_sec") or 3.0)
+    expected_segments = None
+    for st in mpd_info.get("streams") or []:
+        if st.get("content_type") == "video" and st.get("timeline"):
+            expected_segments = len(st["timeline"])
+            break
+    if expected_segments is None and mpd_info.get("media_presentation_duration_sec"):
+        expected_segments = max(1, round(mpd_info["media_presentation_duration_sec"] / max(0.1, seg_dur)))
+
+    direct_usable = init_v_ok and len(selected_video_chunks) > 0
+    recovered = direct_usable and (
+        bool(corrupt_v)
+        or bool(corrupt_a)
+        or bool(missing_v)
+        or (not init_a_ok and bool(raw_amap))
+    )
+
+    return {
+        "init_video": init_video,
+        "init_video_valid": init_v_ok,
+        "init_video_error": None if init_v_ok else init_v_err,
+        "init_audio": init_audio,
+        "init_audio_valid": init_a_ok,
+        "init_audio_error": None if init_a_ok else init_a_err,
+        "audio_usable": audio_usable,
+        "video_indices": selected_v_indices,
+        "video_chunks": selected_video_chunks,
+        "audio_chunks": selected_audio_chunks,
+        "corrupt_video_chunks": corrupt_v,
+        "corrupt_audio_chunks": corrupt_a,
+        "missing_video_indices": missing_v,
+        "missing_audio_indices": missing_a,
+        "expected_segments": expected_segments,
+        "segment_duration_sec": seg_dur,
+        "estimated_duration_sec": round(len(selected_video_chunks) * seg_dur, 3),
+        "direct_usable": direct_usable,
+        "recovered": recovered,
+        "mpd_info": mpd_info,
+    }
+
+
+def get_configured_background_record_path() -> str | None:
+    """Return Steam's configured BackgroundRecordPath from localconfig.vdf even if unmounted."""
     for vdf in sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/config/localconfig.vdf"))):
         try:
             text = Path(vdf).read_text(encoding="utf-8", errors="ignore")
@@ -40,9 +469,21 @@ def discover_default_clips_dir() -> str:
             continue
         m = re.search(r'"BackgroundRecordPath"\s+"([^"]+)"', text)
         if m:
-            candidate = os.path.join(os.path.expanduser(m.group(1)), "clips")
-            if os.path.isdir(candidate):
-                return candidate
+            raw = m.group(1).strip()
+            if raw:
+                return os.path.expanduser(raw)
+    return None
+
+
+def discover_default_clips_dir() -> str:
+    env_dir = os.environ.get("STEAM_CLIPS_DIR")
+    if env_dir:
+        return env_dir
+    cfg = get_configured_background_record_path()
+    if cfg:
+        candidate = os.path.join(cfg, "clips")
+        if os.path.isdir(candidate):
+            return candidate
     matches = sorted(glob.glob(os.path.expanduser("~/.local/share/Steam/userdata/*/gamerecordings/clips")))
     if matches:
         return matches[0]
@@ -152,13 +593,13 @@ def get_game_name(appid: str) -> str:
     return f"App_{appid}"
 
 
-def get_stream_height(mpd_file: str) -> int:
+def get_stream_height(media_file: str) -> int:
     try:
         out = subprocess.check_output(
             [
                 "ffprobe", "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=height", "-of", "default=noprint_wrappers=1:nokey=1",
-                mpd_file,
+                media_file,
             ],
             stderr=subprocess.DEVNULL,
         ).decode().strip()
@@ -178,20 +619,31 @@ def load_history(hist_path: str) -> dict:
     if os.path.exists(hist_path):
         try:
             with open(hist_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
         except Exception as e:
-            print(f"[-] Warning: Failed to read history file: {e}")
+            print(f"[-] Warning: Failed to read history file: {e}", file=sys.stderr)
     return {}
 
 
 def save_history(hist_path: str, history: dict):
+    tmp_path = f"{hist_path}.tmp.{os.getpid()}"
     try:
-        tmp_path = hist_path + ".tmp"
+        parent = os.path.dirname(os.path.abspath(hist_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, hist_path)
     except Exception as e:
-        print(f"[-] Warning: Failed to save history file: {e}")
+        print(f"[-] Warning: Failed to save history file: {e}", file=sys.stderr)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def is_clip_processed(clip_path: str, history: dict, force_reextract: bool = False) -> bool:
@@ -202,23 +654,59 @@ def is_clip_processed(clip_path: str, history: dict, force_reextract: bool = Fal
     return os.path.basename(clip_path) in history
 
 
-def mark_clip_extracted(clip_path: str, out_file: str, history: dict, hist_path: str):
+def mark_clip_extracted(
+    clip_path: str,
+    out_file: str,
+    history: dict,
+    hist_path: str,
+    recovery_meta: dict | None = None,
+):
     folder_name = os.path.basename(clip_path)
     try:
         os.remove(os.path.join(clip_path, ".atomic"))
     except OSError:
         pass
     try:
-        with open(os.path.join(clip_path, ".extracted"), "w", encoding="utf-8") as f:
+        marker_tmp = os.path.join(clip_path, f".extracted.tmp.{os.getpid()}")
+        with open(marker_tmp, "w", encoding="utf-8") as f:
             f.write(f"extracted_to: {out_file}\ntimestamp: {time.time()}\n")
+            if recovery_meta and recovery_meta.get("recovered"):
+                f.write(
+                    f"recovered: true\n"
+                    f"dropped_corrupt_chunks: {recovery_meta.get('dropped_corrupt_chunks', 0)}\n"
+                    f"missing_chunks: {recovery_meta.get('missing_chunks', 0)}\n"
+                )
+        os.replace(marker_tmp, os.path.join(clip_path, ".extracted"))
     except Exception:
         pass
-    history[folder_name] = {
+    entry = {
         "out_file": os.path.basename(out_file),
         "status": "extracted",
         "extracted_at": time.time(),
     }
+    if recovery_meta and recovery_meta.get("recovered"):
+        entry["recovered"] = True
+        entry["dropped_corrupt_chunks"] = recovery_meta.get("dropped_corrupt_chunks", 0)
+        entry["missing_chunks"] = recovery_meta.get("missing_chunks", 0)
+    history[folder_name] = entry
     save_history(hist_path, history)
+
+
+def _send_extract_notification(raw_game_name: str, out_file: str, size_mb: float) -> None:
+    if os.environ.get("STEAM_CLIPS_NO_NOTIFY") in ("1", "true", "yes"):
+        return
+    try:
+        subprocess.Popen(
+            [
+                "notify-send", "-e", "-t", "4000", "Steam Clip Extracted",
+                f"{raw_game_name} ({size_mb:.1f} MB)\n{os.path.basename(out_file)}",
+                "--icon=video-x-generic",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
 
 
 def extract_clip(
@@ -229,6 +717,7 @@ def extract_clip(
     appid_filter: str = None,
     max_height: int = 1440,
     force_reextract: bool = False,
+    no_notify: bool = False,
 ) -> bool:
     folder_name = os.path.basename(clip_path)
     parts = folder_name.split("_")
@@ -250,11 +739,11 @@ def extract_clip(
             save_history(hist_path, history)
         return False
 
-    if os.path.exists(out_file) and os.path.getsize(out_file) > 0:
+    if not force_reextract and os.path.exists(out_file) and os.path.getsize(out_file) > 0:
         mark_clip_extracted(clip_path, out_file, history, hist_path)
         return False
 
-    mpd_candidates = glob.glob(os.path.join(clip_path, "video", "*", "session.mpd"))
+    mpd_candidates = sorted(glob.glob(os.path.join(clip_path, "video", "*", "session.mpd")))
     if not mpd_candidates:
         return False
 
@@ -270,35 +759,46 @@ def extract_clip(
         print(f"[-] Failed to read {mpd_file}: {e}")
         return False
 
-    init_video = os.path.join(video_seg_dir, "init-stream0.m4s")
-    init_audio = os.path.join(video_seg_dir, "init-stream1.m4s")
-    v_chunks = sorted(glob.glob(os.path.join(video_seg_dir, "chunk-stream0-*.m4s")))
-    a_chunks = sorted(glob.glob(os.path.join(video_seg_dir, "chunk-stream1-*.m4s")))
+    timeline = reconstruct_segment_timeline(video_seg_dir, mpd_text=content)
+    if timeline["corrupt_video_chunks"] or timeline["corrupt_audio_chunks"] or timeline["missing_video_indices"]:
+        print(
+            f"[!] Segment recovery on {folder_name}: "
+            f"valid_v={len(timeline['video_chunks'])}, "
+            f"corrupt_v={len(timeline['corrupt_video_chunks'])}, "
+            f"missing_v={len(timeline['missing_video_indices'])}, "
+            f"corrupt_a={len(timeline['corrupt_audio_chunks'])}",
+            flush=True,
+        )
 
-    temp_mpd = os.path.join(video_seg_dir, ".session_export.mpd")
+    temp_mpd = os.path.join(video_seg_dir, f".session_export_{os.getpid()}.mpd")
     try:
-        if os.path.isfile(init_video) and v_chunks:
+        if timeline["direct_usable"]:
             with tempfile.TemporaryDirectory() as td:
                 v_raw = os.path.join(td, "v.mp4")
                 with open(v_raw, "wb") as vf:
-                    with open(init_video, "rb") as inf:
-                        vf.write(inf.read())
-                    for ch in v_chunks:
+                    with open(timeline["init_video"], "rb") as inf:
+                        shutil.copyfileobj(inf, vf)
+                    for ch in timeline["video_chunks"]:
                         with open(ch, "rb") as cf:
-                            vf.write(cf.read())
+                            shutil.copyfileobj(cf, vf)
 
                 inputs = ["-i", v_raw]
-                if os.path.isfile(init_audio) and a_chunks:
+                if timeline["audio_usable"] and timeline["audio_chunks"]:
                     a_raw = os.path.join(td, "a.mp4")
                     with open(a_raw, "wb") as af:
-                        with open(init_audio, "rb") as inf:
-                            af.write(inf.read())
-                        for ch in a_chunks:
+                        with open(timeline["init_audio"], "rb") as inf:
+                            shutil.copyfileobj(inf, af)
+                        for ch in timeline["audio_chunks"]:
                             with open(ch, "rb") as cf:
-                                af.write(cf.read())
+                                shutil.copyfileobj(cf, af)
                     inputs.extend(["-i", a_raw])
+                elif not timeline["init_audio_valid"] and timeline["corrupt_audio_chunks"]:
+                    print(
+                        f"[!] Skipping corrupt audio track on {folder_name} ({timeline['init_audio_error']}); remuxing video-only.",
+                        flush=True,
+                    )
 
-                source_height = get_stream_height(v_raw)
+                source_height = get_stream_height(v_raw) or timeline["mpd_info"].get("video_height", 0)
                 if max_height > 0 and source_height > max_height:
                     cmd = [
                         "ffmpeg", "-y", "-loglevel", "error",
@@ -315,10 +815,24 @@ def extract_clip(
                         "-c", "copy", "-movflags", "+faststart", tmp_file,
                     ]
                     mode_desc = f"Direct fMP4 copy ({source_height}p)"
+                if timeline["recovered"]:
+                    mode_desc += ", recovered"
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         else:
-            source_height = get_stream_height(mpd_file)
-            fixed_content = re.sub(r'start="PT[^"]*S"', 'start="PT0.0S"', content)
+            # No usable direct fMP4 stream: reject outright if init/all chunks are known corrupt
+            if (not timeline["init_video_valid"] and os.path.exists(timeline["init_video"])) or (
+                timeline["corrupt_video_chunks"] and not timeline["video_chunks"]
+            ):
+                print(
+                    f"[-] Skipping unrecoverable corrupt clip {folder_name}: "
+                    f"init_v={timeline['init_video_error'] or 'ok'}, "
+                    f"corrupt_v={len(timeline['corrupt_video_chunks'])}",
+                    file=sys.stderr,
+                )
+                return False
+
+            source_height = get_stream_height(mpd_file) or timeline["mpd_info"].get("video_height", 0)
+            fixed_content = patch_mpd_start_offset(content)
             with open(temp_mpd, "w", encoding="utf-8") as f:
                 f.write(fixed_content)
 
@@ -328,26 +842,29 @@ def extract_clip(
                     "-i", temp_mpd,
                     "-vf", f"scale=-2:{max_height}",
                     "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20",
-                    "-c:a", "copy", tmp_file,
+                    "-c:a", "copy", "-movflags", "+faststart", tmp_file,
                 ]
                 mode_desc = f"Downscaled to {max_height}p via NVENC"
             else:
-                cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", temp_mpd, "-c", "copy", tmp_file]
+                cmd = [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-i", temp_mpd, "-c", "copy", "-movflags", "+faststart", tmp_file,
+                ]
                 mode_desc = f"Direct copy ({source_height}p)"
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
         if res.returncode == 0 and os.path.exists(tmp_file) and os.path.getsize(tmp_file) > 0:
-            os.rename(tmp_file, out_file)
+            os.replace(tmp_file, out_file)
             size_mb = os.path.getsize(out_file) / (1024 * 1024)
             print(f"[+] Extracted: {os.path.basename(out_file)} ({size_mb:.1f} MB, {mode_desc})")
-            mark_clip_extracted(clip_path, out_file, history, hist_path)
-            try:
-                subprocess.Popen(
-                    ["notify-send", "-e", "-t", "4000", "Steam Clip Extracted", f"{raw_game_name} ({size_mb:.1f} MB)\n{os.path.basename(out_file)}", "--icon=video-x-generic"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-            except Exception:
-                pass
+            recovery_meta = {
+                "recovered": timeline["recovered"],
+                "dropped_corrupt_chunks": len(timeline["corrupt_video_chunks"]) + len(timeline["corrupt_audio_chunks"]),
+                "missing_chunks": len(timeline["missing_video_indices"]),
+            }
+            mark_clip_extracted(clip_path, out_file, history, hist_path, recovery_meta=recovery_meta)
+            if not no_notify:
+                _send_extract_notification(raw_game_name, out_file, size_mb)
             return True
 
         print(f"[-] FFmpeg error on {folder_name}: {res.stderr.strip()}")
@@ -392,6 +909,300 @@ def cleanup_stale_tmp_exports(output_dir: str):
             pass
 
 
+def _is_lock_held(lock_path: str) -> bool:
+    if not os.path.exists(lock_path):
+        return False
+    try:
+        with open(lock_path, "r", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                return False
+            except OSError:
+                return True
+    except OSError:
+        return False
+
+
+def _has_nvenc_encoder() -> bool:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False
+    try:
+        out = subprocess.check_output(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        return "h264_nvenc" in out
+    except Exception:
+        return False
+
+
+def inspect_clip_folder(clip_path: str, history: dict, output_dir: str) -> dict:
+    """Inspect a single Steam `clip_*` folder and summarize processing & segment integrity."""
+    folder_name = os.path.basename(clip_path)
+    parts = folder_name.split("_")
+    appid = parts[1] if len(parts) > 1 else "unknown"
+    hist_entry = history.get(folder_name) or {}
+    marker_exists = os.path.exists(os.path.join(clip_path, ".extracted"))
+    atomic_marker = os.path.exists(os.path.join(clip_path, ".atomic"))
+
+    processed = marker_exists or (folder_name in history)
+    out_name = hist_entry.get("out_file")
+    if processed:
+        if hist_entry.get("status") == "deleted" or (out_name and not os.path.exists(os.path.join(output_dir, out_name))):
+            state = "deleted"
+        else:
+            state = "extracted"
+    else:
+        state = "pending"
+
+    mpd_candidates = sorted(glob.glob(os.path.join(clip_path, "video", "*", "session.mpd")))
+    if not mpd_candidates:
+        return {
+            "clip": folder_name,
+            "appid": appid,
+            "state": state,
+            "atomic": atomic_marker,
+            "mpd_present": False,
+            "usable": False,
+            "recovered": False,
+            "valid_video_chunks": 0,
+            "corrupt_video_chunks": 0,
+            "missing_video_indices": [],
+            "issues": ["missing_session_mpd"],
+        }
+
+    mpd_file = mpd_candidates[0]
+    timeline = reconstruct_segment_timeline(os.path.dirname(mpd_file))
+    issues: list[str] = []
+    if not timeline["mpd_info"].get("valid_xml"):
+        issues.append(timeline["mpd_info"].get("error") or "invalid_mpd_xml")
+    if not timeline["init_video_valid"]:
+        issues.append(f"init_video:{timeline['init_video_error']}")
+    if timeline["corrupt_video_chunks"]:
+        issues.append(f"corrupt_video_chunks:{len(timeline['corrupt_video_chunks'])}")
+    if timeline["missing_video_indices"]:
+        issues.append(f"missing_video_indices:{timeline['missing_video_indices']}")
+    if not timeline["init_audio_valid"] and (timeline["corrupt_audio_chunks"] or os.path.exists(timeline["init_audio"])):
+        issues.append(f"init_audio:{timeline['init_audio_error']}")
+    if timeline["corrupt_audio_chunks"]:
+        issues.append(f"corrupt_audio_chunks:{len(timeline['corrupt_audio_chunks'])}")
+
+    return {
+        "clip": folder_name,
+        "appid": appid,
+        "state": state,
+        "atomic": atomic_marker,
+        "mpd_present": True,
+        "usable": timeline["direct_usable"],
+        "recovered": timeline["recovered"],
+        "valid_video_chunks": len(timeline["video_chunks"]),
+        "corrupt_video_chunks": len(timeline["corrupt_video_chunks"]),
+        "missing_video_indices": timeline["missing_video_indices"],
+        "estimated_duration_sec": timeline["estimated_duration_sec"],
+        "issues": issues,
+    }
+
+
+def collect_status(
+    clips_dir: str,
+    output_dir: str,
+    appid_filter: str | None = None,
+    lock_file: str | None = None,
+) -> dict:
+    """Collect structured status of clips, history, locks, and segment health."""
+    active_lock = lock_file or LOCK_FILE
+    hist_path = history_file_for(output_dir)
+    history = load_history(hist_path)
+    cfg_root = get_configured_background_record_path()
+
+    clip_reports: list[dict] = []
+    if os.path.isdir(clips_dir):
+        for clip_path in sorted(glob.glob(os.path.join(clips_dir, "clip_*"))):
+            if not os.path.isdir(clip_path):
+                continue
+            folder_name = os.path.basename(clip_path)
+            parts = folder_name.split("_")
+            appid = parts[1] if len(parts) > 1 else "unknown"
+            if appid_filter and appid != str(appid_filter):
+                continue
+            clip_reports.append(inspect_clip_folder(clip_path, history, output_dir))
+
+    orphaned_tmp = (
+        sorted(os.path.basename(p) for p in glob.glob(os.path.join(output_dir, ".tmp_*.mp4")))
+        if os.path.isdir(output_dir)
+        else []
+    )
+
+    counts = {
+        "total": len(clip_reports),
+        "pending": sum(1 for c in clip_reports if c["state"] == "pending"),
+        "extracted": sum(1 for c in clip_reports if c["state"] == "extracted"),
+        "deleted": sum(1 for c in clip_reports if c["state"] == "deleted"),
+        "unusable": sum(1 for c in clip_reports if not c["usable"]),
+        "degraded": sum(1 for c in clip_reports if c["issues"]),
+    }
+
+    return {
+        "tool": "steam-extract-clips",
+        "version": VERSION,
+        "timestamp": time.time(),
+        "configured_background_record_path": cfg_root,
+        "configured_root_exists": bool(cfg_root and os.path.isdir(cfg_root)) if cfg_root else None,
+        "clips_dir": clips_dir,
+        "clips_dir_exists": os.path.isdir(clips_dir),
+        "output_dir": output_dir,
+        "output_dir_exists": os.path.isdir(output_dir),
+        "history_file": hist_path,
+        "history_entries": len(history),
+        "game_running": is_game_running(),
+        "lock_file": active_lock,
+        "lock_active": _is_lock_held(active_lock),
+        "orphaned_tmp_files": orphaned_tmp,
+        "counts": counts,
+        "clips": clip_reports,
+    }
+
+
+def run_doctor(
+    clips_dir: str,
+    output_dir: str,
+    appid_filter: str | None = None,
+    max_height: int = 1440,
+    lock_file: str | None = None,
+) -> dict:
+    """Run comprehensive pre-flight diagnostics for `steam-extract-clips`."""
+    status = collect_status(clips_dir, output_dir, appid_filter=appid_filter, lock_file=lock_file)
+    checks: list[dict] = []
+
+    def _add(name: str, level: str, detail: str) -> None:
+        checks.append({"check": name, "status": level, "detail": detail})
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    _add("ffmpeg", "ok" if ffmpeg_path else "error", ffmpeg_path or "ffmpeg not found in PATH")
+
+    ffprobe_path = shutil.which("ffprobe")
+    _add("ffprobe", "ok" if ffprobe_path else "error", ffprobe_path or "ffprobe not found in PATH")
+
+    if max_height > 0:
+        has_nvenc = _has_nvenc_encoder()
+        _add(
+            "h264_nvenc",
+            "ok" if has_nvenc else "warn",
+            "h264_nvenc available" if has_nvenc else "h264_nvenc not reported by ffmpeg (use --height 0 for lossless copy)",
+        )
+
+    notify_path = shutil.which("notify-send")
+    _add("notify-send", "ok" if notify_path else "warn", notify_path or "notify-send missing (notifications disabled)")
+
+    if status["configured_background_record_path"]:
+        if status["configured_root_exists"]:
+            _add("background_record_path", "ok", status["configured_background_record_path"])
+        else:
+            _add(
+                "background_record_path",
+                "warn",
+                f"Configured Steam BackgroundRecordPath is unmounted/missing: {status['configured_background_record_path']}",
+            )
+
+    if os.path.isdir(clips_dir) and os.access(clips_dir, os.R_OK):
+        _add("clips_dir", "ok", f"Readable: {clips_dir}")
+    else:
+        _add("clips_dir", "error", f"Missing or unreadable clips directory: {clips_dir}")
+
+    if os.path.isdir(output_dir):
+        if os.access(output_dir, os.W_OK):
+            _add("output_dir", "ok", f"Writable: {output_dir}")
+        else:
+            _add("output_dir", "error", f"Output directory not writable: {output_dir}")
+    else:
+        parent = os.path.dirname(os.path.abspath(output_dir))
+        if os.path.isdir(parent) and os.access(parent, os.W_OK):
+            _add("output_dir", "warn", f"Does not exist yet (parent writable): {output_dir}")
+        else:
+            _add("output_dir", "error", f"Output directory and writable parent missing: {output_dir}")
+
+    hist_path = status["history_file"]
+    if os.path.exists(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                _add("history_file", "ok", f"Valid JSON ({len(parsed)} entries)")
+            else:
+                _add("history_file", "error", f"History file root must be JSON object: {hist_path}")
+        except Exception as exc:
+            _add("history_file", "error", f"Corrupt history JSON ({hist_path}): {exc}")
+    else:
+        _add("history_file", "ok", f"Not yet created ({hist_path})")
+
+    if status["orphaned_tmp_files"]:
+        _add(
+            "orphaned_tmp_exports",
+            "warn",
+            f"{len(status['orphaned_tmp_files'])} orphaned .tmp_*.mp4 file(s): {', '.join(status['orphaned_tmp_files'][:5])}",
+        )
+    else:
+        _add("orphaned_tmp_exports", "ok", "No orphaned temp exports")
+
+    unusable = [c for c in status["clips"] if not c["usable"]]
+    degraded = [c for c in status["clips"] if c["usable"] and c["issues"]]
+    if unusable:
+        _add(
+            "clip_integrity",
+            "error",
+            f"{len(unusable)} unrecoverable clip(s): {', '.join(c['clip'] for c in unusable[:5])}",
+        )
+    elif degraded:
+        _add(
+            "clip_integrity",
+            "warn",
+            f"{len(degraded)} recoverable degraded clip(s) with corrupt/missing chunks",
+        )
+    else:
+        _add("clip_integrity", "ok", f"All {status['counts']['total']} clip(s) healthy")
+
+    errors = sum(1 for c in checks if c["status"] == "error")
+    warnings = sum(1 for c in checks if c["status"] == "warn")
+    return {
+        "tool": "steam-extract-clips",
+        "version": VERSION,
+        "healthy": errors == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "checks": checks,
+        "status": status,
+    }
+
+
+def _print_status_text(status: dict) -> None:
+    c = status["counts"]
+    print(f"steam-extract-clips v{status['version']} Status")
+    print(f"  Clips dir      : {status['clips_dir']} ({'OK' if status['clips_dir_exists'] else 'MISSING'})")
+    print(f"  Output dir     : {status['output_dir']} ({'OK' if status['output_dir_exists'] else 'MISSING'})")
+    print(f"  History file   : {status['history_file']} ({status['history_entries']} entries)")
+    print(f"  Game running   : {'YES' if status['game_running'] else 'NO'}")
+    print(f"  Extractor lock : {'ACTIVE' if status['lock_active'] else 'IDLE'}")
+    print(
+        f"  Clips          : total={c['total']}, pending={c['pending']}, "
+        f"extracted={c['extracted']}, deleted={c['deleted']}, "
+        f"degraded={c['degraded']}, unusable={c['unusable']}"
+    )
+    if status["orphaned_tmp_files"]:
+        print(f"  Orphaned temps : {', '.join(status['orphaned_tmp_files'])}")
+
+
+def _print_doctor_text(report: dict) -> None:
+    badge = "HEALTHY" if report["healthy"] else "UNHEALTHY"
+    print(f"steam-extract-clips v{report['version']} Doctor: {badge} ({report['errors']} errors, {report['warnings']} warnings)")
+    for chk in report["checks"]:
+        tag = {"ok": "OK  ", "warn": "WARN", "error": "ERR "}.get(chk["status"], chk["status"].upper())
+        print(f"  [{tag}] {chk['check']}: {chk['detail']}")
+
+
 def run_extraction(
     clips_dir: str,
     output_dir: str,
@@ -402,6 +1213,8 @@ def run_extraction(
     sync_delete: bool = False,
     mute_chimes: bool = False,
     quiet: bool = False,
+    lock_file: str | None = None,
+    no_notify: bool = False,
 ):
     if mute_chimes:
         ensure_steam_sounds_muted()
@@ -412,8 +1225,12 @@ def run_extraction(
             print("[!] Game is currently active. Skipping extraction until game closes (use --force to override).")
         return 0
 
+    active_lock = lock_file or LOCK_FILE
     try:
-        lock_fd = open(LOCK_FILE, "w", encoding="utf-8")
+        lock_parent = os.path.dirname(os.path.abspath(active_lock))
+        if lock_parent:
+            os.makedirs(lock_parent, exist_ok=True)
+        lock_fd = open(active_lock, "w", encoding="utf-8")
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except (IOError, OSError):
         print("[!] Another extraction process is already running. Skipping.")
@@ -447,6 +1264,7 @@ def run_extraction(
             if extract_clip(
                 clip_path, output_dir, history, hist_path,
                 appid_filter=appid_filter, max_height=max_height, force_reextract=force_reextract,
+                no_notify=no_notify,
             ):
                 extracted_count += 1
 
@@ -465,23 +1283,78 @@ def run_extraction(
             pass
 
 
-def main():
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected integer, got {raw!r}") from exc
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f"Value must be > 0, got {val}")
+    return val
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected integer, got {raw!r}") from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"Value must be >= 0, got {val}")
+    return val
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Extract Steam Game Recording DASH clips to MP4.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--watch", "-w", action="store_true", help="Continuously watch and extract clips")
     parser.add_argument("--live", "-l", action="store_true", help="Extract clips even while game is running")
     parser.add_argument("--force", "-f", action="store_true", help="Force extraction now even if game is running")
-    parser.add_argument("--interval", "-i", type=int, default=5, help="Watch check interval in seconds (default: 5)")
+    parser.add_argument("--interval", "-i", type=_positive_int, default=5, help="Watch check interval in seconds (default: 5)")
     parser.add_argument("--appid", default=None, help="Only extract clips for a specific Steam AppID (e.g. 282440)")
-    parser.add_argument("--height", type=int, default=1440, help="Target max height before NVENC downscale (0 = copy native)")
+    parser.add_argument("--height", type=_non_negative_int, default=1440, help="Target max height before NVENC downscale (0 = copy native)")
     parser.add_argument("--clips-dir", default=None, help="Steam clips directory (auto-discovered dynamically if omitted)")
     parser.add_argument("--output-dir", default=discover_default_output_dir(), help="Exported MP4 directory")
     parser.add_argument("--sync-delete", action="store_true", help="Delete raw Steam clip folder if exported MP4 was deleted")
     parser.add_argument("--reextract", action="store_true", help="Ignore history and re-extract")
     parser.add_argument("--mute-ui-chimes", action="store_true", help="Replace Steam recording toast .wav files with silent WAVs")
-    args = parser.parse_args()
+    parser.add_argument("--no-notify", action="store_true", help="Suppress desktop notifications")
+    parser.add_argument("--status", action="store_true", help="Inspect extraction queue, history, and segment health then exit")
+    parser.add_argument("--doctor", action="store_true", help="Run full pre-flight diagnostics (FFmpeg, paths, clip integrity) and exit")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output for --status or --doctor")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     pinned_clips_dir = args.clips_dir
     active_clips_dir = pinned_clips_dir or discover_default_clips_dir()
+
+    if args.doctor:
+        report = run_doctor(
+            active_clips_dir,
+            args.output_dir,
+            appid_filter=args.appid,
+            max_height=args.height,
+        )
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            _print_doctor_text(report)
+        return 0 if report["healthy"] else 1
+
+    if args.status:
+        status = collect_status(
+            active_clips_dir,
+            args.output_dir,
+            appid_filter=args.appid,
+        )
+        if args.as_json:
+            print(json.dumps(status, indent=2))
+        else:
+            _print_status_text(status)
+        return 0
 
     if args.watch:
         print(f"[*] Watching {active_clips_dir} -> {args.output_dir}", flush=True)
@@ -501,6 +1374,7 @@ def main():
                 force=force_flag, sync_delete=args.sync_delete,
                 mute_chimes=args.mute_ui_chimes,
                 quiet=True,
+                no_notify=args.no_notify,
             )
             if rc < 0:
                 if not storage_unavailable:
@@ -536,8 +1410,10 @@ def main():
             appid_filter=args.appid, max_height=args.height,
             force=args.force, force_reextract=args.reextract,
             sync_delete=args.sync_delete, mute_chimes=args.mute_ui_chimes,
+            no_notify=args.no_notify,
         )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
